@@ -813,3 +813,24 @@ def test_prepare_cluster_applies_read_only_root_filesystem(
             assert security_context["capabilities"] == {"drop": ["ALL"]}
         else:
             assert security_context == {"readOnlyRootFilesystem": True}
+
+
+def test_prepare_cluster_disables_api_token_and_service_links(dask_resource_manager):
+    """Start Dask pods without the API token and service environment variables."""
+    with patch.object(dask_resource_manager, "_add_image_pull_secrets"), patch.object(
+        dask_resource_manager, "_add_hostpath_volumes"
+    ), patch.object(dask_resource_manager, "_add_workspace_volume"), patch.object(
+        dask_resource_manager, "_add_shared_volume"
+    ), patch.object(
+        dask_resource_manager, "_add_eos_volume"
+    ), patch.object(
+        dask_resource_manager.secrets_store,
+        "get_file_secrets_volume_as_k8s_specs",
+        return_value={"name": "secrets-volume"},
+    ):
+        dask_resource_manager._prepare_cluster()
+
+    for component in ("worker", "scheduler"):
+        pod_spec = dask_resource_manager.cluster_body["spec"][component]["spec"]
+        assert pod_spec["automountServiceAccountToken"] is False
+        assert pod_spec["enableServiceLinks"] is False

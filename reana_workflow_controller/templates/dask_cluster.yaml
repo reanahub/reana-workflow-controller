@@ -4,6 +4,10 @@ spec:
   worker:
     replicas: 0
     spec:
+      # Dask pods run the user's image and code, and need neither the Kubernetes
+      # API nor environment variables describing every service in the namespace.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       containers:
         - name: worker
           imagePullPolicy: "IfNotPresent"
@@ -14,6 +18,10 @@ spec:
               protocol: TCP
   scheduler:
     spec:
+      # Dask pods run the user's image and code, and need neither the Kubernetes
+      # API nor environment variables describing every service in the namespace.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       containers:
         - name: scheduler
           imagePullPolicy: "IfNotPresent"
