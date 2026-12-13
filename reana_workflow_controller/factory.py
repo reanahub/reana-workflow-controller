@@ -13,7 +13,7 @@ from __future__ import absolute_import
 import logging
 import os
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from marshmallow.exceptions import ValidationError
 from reana_commons.config import REANA_LOG_FORMAT, REANA_LOG_LEVEL, REANA_WORKFLOW_UMASK
 from reana_db.database import Session
@@ -46,6 +46,19 @@ def handle_args_validation_error(error: UnprocessableEntity):
         error_message = ". ".join(validation_messages)
 
     return jsonify({"message": error_message}), 400
+
+
+def refuse_repeated_user_argument():
+    """Refuse requests that name more than one user.
+
+    The API reads the first ``user`` argument, so a request carrying several
+    of them is ambiguous and is refused before reaching any view.
+    """
+    if len(request.args.getlist("user")) > 1:
+        return (
+            jsonify({"message": "The 'user' argument must be given only once."}),
+            400,
+        )
 
 
 def create_app(config_mapping=None):
@@ -82,6 +95,7 @@ def create_app(config_mapping=None):
     app.register_blueprint(workflows_workspace.blueprint, url_prefix="/api")
 
     app.register_error_handler(UnprocessableEntity, handle_args_validation_error)
+    app.before_request(refuse_repeated_user_argument)
 
     app.session = Session
     return app

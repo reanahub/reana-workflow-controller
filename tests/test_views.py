@@ -3278,3 +3278,49 @@ def test_get_workflow_share_status_valid_until_set(
         response_data = res.get_json()
         shared_with = response_data["shared_with"][0]
         assert shared_with["valid_until"] == valid_until + "T00:00:00"
+
+
+def test_repeated_user_argument_is_refused_before_download(
+    app, user0, user1, sample_serial_workflow_in_db
+):
+    """Refuse a download naming the owner and then another user."""
+    workflow = sample_serial_workflow_in_db
+    os.makedirs(workflow.workspace_path, exist_ok=True)
+    with open(os.path.join(workflow.workspace_path, "secret.txt"), "w") as f:
+        f.write("owner only")
+    url = url_for(
+        "workspaces.download_file",
+        workflow_id_or_name=str(workflow.id_),
+        file_name="secret.txt",
+    )
+    with app.test_client() as client:
+        owner = client.get(url, query_string={"user": str(user0.id_)})
+        repeated = client.get(
+            url, query_string=[("user", str(user0.id_)), ("user", str(user1.id_))]
+        )
+    assert owner.status_code == 200
+    assert repeated.status_code == 400
+    assert b"owner only" not in repeated.data
+
+
+@pytest.mark.parametrize(
+    "method,endpoint,kwargs",
+    [
+        ("get", "workflows.get_workflows", {}),
+        (
+            "get",
+            "workspaces.download_file",
+            {"workflow_id_or_name": "my-workflow", "file_name": "secret.txt"},
+        ),
+        ("post", "workspaces.upload_file", {"workflow_id_or_name": "my-workflow"}),
+    ],
+)
+def test_repeated_user_argument_is_refused(app, user0, user1, method, endpoint, kwargs):
+    """Refuse requests naming several users before reaching the view."""
+    with app.test_client() as client:
+        res = getattr(client, method)(
+            url_for(endpoint, **kwargs),
+            query_string=[("user", str(user1.id_)), ("user", str(user0.id_))],
+        )
+    assert res.status_code == 400
+    assert "only once" in res.get_json()["message"]
