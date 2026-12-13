@@ -282,6 +282,21 @@ def _quote_engine_argument(value):
     return shlex.quote(value).replace("$", "$$")
 
 
+def _pre_stop_hook_timeout(grace_period):
+    """Return the timeout of the job controller's pre-stop hook.
+
+    The kubelet starts the termination grace period before running the hook,
+    so the hook times out earlier, to give Kubernetes time to record the
+    failure. Keep 10 seconds of headroom, or half of a shorter grace period.
+    Below 2 seconds, use half a second. (With no grace period at all,
+    Kubernetes does not run the hook.)
+    """
+    grace_period = int(grace_period)
+    if grace_period < 2:
+        return 0.5
+    return max(1, grace_period - min(10, grace_period // 2))
+
+
 class WorkflowRunManager:
     """Interface which specifies how to manage workflow runs."""
 
@@ -927,24 +942,33 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                                 # the pod's own termination grace period
                                 # (previously a hardcoded 10s, which could
                                 # cut off /shutdown before it finished
-                                # stopping every job). A ConnectionRefused
-                                # (job-controller already gone, a common,
-                                # benign teardown case) or any other error
-                                # here must not fail this hook -- the pod
-                                # deletion this guards must proceed either
-                                # way.
-                                "import urllib.request\n"
+                                # stopping every job), minus some headroom,
+                                # to give Kubernetes time to record a timeout
+                                # before its own deadline. The hook fails when
+                                # the job controller reports that it could
+                                # not stop some jobs, or does not answer in
+                                # time, so that Kubernetes records a
+                                # FailedPreStopHook event; the pod is still
+                                # deleted. A refused connection means that
+                                # the job controller is already gone, a
+                                # common, benign teardown case.
+                                "import sys, urllib.error, urllib.request\n"
                                 "try:\n"
                                 "    urllib.request.build_opener("
                                 "urllib.request.ProxyHandler({{}})"
                                 ").open("
                                 "'http://127.0.0.1:{}{}', timeout={}).read()\n"
+                                "except urllib.error.URLError as error:\n"
+                                "    sys.exit(0 if isinstance("
+                                "error.reason, ConnectionRefusedError) else 1)\n"
                                 "except Exception:\n"
-                                "    pass"
+                                "    sys.exit(1)"
                             ).format(
                                 JOB_CONTROLLER_CONTAINER_PORT,
                                 JOB_CONTROLLER_SHUTDOWN_ENDPOINT,
-                                REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD,
+                                _pre_stop_hook_timeout(
+                                    REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD
+                                ),
                             ),
                         ]
                     )

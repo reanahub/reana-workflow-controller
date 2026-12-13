@@ -10,7 +10,13 @@
 
 from __future__ import absolute_import, print_function
 
+import http.server
+import socket
 import subprocess
+import sys
+import threading
+import time
+import urllib.error
 
 import pytest
 from kubernetes.client.rest import ApiException
@@ -40,6 +46,7 @@ from reana_workflow_controller.workflow_run_manager import (
     INVALID_CERN_USER_MESSAGE,
     KubernetesWorkflowRunManager,
     _container_image_aliases,
+    _pre_stop_hook_timeout,
 )
 
 
@@ -350,17 +357,13 @@ def test_create_job_spec_job_controller_runs_as_runtime_user(
     # empty ProxyHandler, not the bare (proxy-aware) urlopen default.
     assert "urllib.request.ProxyHandler({})" in shutdown_command[2]
     assert "urllib.request.urlopen(" not in shutdown_command[2]
-    # The timeout must match the pod's own termination grace period, not a
-    # shorter hardcoded value that could cut /shutdown off before it
-    # finished stopping every job.
-    assert (
-        f"timeout={REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD})"
-        in shutdown_command[2]
-    )
-    # A failure here (e.g. job-controller already gone, a common, benign
-    # teardown case) must not fail the hook -- the pod deletion it guards
-    # must proceed regardless.
-    assert "except Exception" in shutdown_command[2]
+    # The timeout is derived from the pod's termination grace period, leaving
+    # most of it for stopping every job, but ending before the kubelet's own
+    # deadline so that a timeout is reported.
+    hook_timeout = _pre_stop_hook_timeout(REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD)
+    assert f"timeout={hook_timeout})" in shutdown_command[2]
+    if int(REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD) > 0:
+        assert hook_timeout < int(REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD)
     compile(shutdown_command[2], "<pre_stop_exec>", "exec")
     assert env_vars["USER"] == "reana"
     assert env_vars["CERN_USER"] == "reana"
@@ -797,3 +800,95 @@ def test_workflow_engine_command_keeps_paths(
         == workflow.workspace_path
     )
     assert not (tmp_path / "injected").exists()
+
+
+class _ShutdownHandler(http.server.BaseHTTPRequestHandler):
+    """Answer the job controller's shutdown request with a given status."""
+
+    status = 200
+    delay = 0
+
+    def do_GET(self):
+        time.sleep(self.delay)
+        self.send_response(self.status)
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize(
+    "grace_period,timeout",
+    [(120, 110), (30, 20), (10, 5), (3, 2), (2, 1), (1, 0.5), (0, 0.5)],
+)
+def test_pre_stop_hook_timeout(grace_period, timeout):
+    """End the pre-stop hook before the grace period ends."""
+    assert _pre_stop_hook_timeout(grace_period) == timeout
+
+
+@pytest.mark.parametrize(
+    "status,delay,exit_code",
+    [(200, 0, 0), (500, 0, 1), (200, 3, 1), (None, 0, 0)],
+    ids=["stopped", "not-stopped", "no-answer", "already-gone"],
+)
+def test_job_controller_pre_stop_hook_reports_failed_shutdown(
+    sample_serial_workflow_in_db,
+    mock_user_secrets,
+    monkeypatch,
+    status,
+    delay,
+    exit_code,
+):
+    """Fail the pre-stop hook when the jobs could not be stopped."""
+    # On Linux, a bound socket that does not listen refuses connections, and
+    # keeps the port from being taken by another process meanwhile. Other
+    # systems, such as macOS, drop the connection attempt instead, so there
+    # the hook's code runs in-process with a refused connection mocked.
+    real_refusal = sys.platform.startswith("linux")
+    server = None
+    bound_socket = None
+    port = 1
+    if status is not None:
+        handler = type(
+            "Handler", (_ShutdownHandler,), {"status": status, "delay": delay}
+        )
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    elif real_refusal:
+        bound_socket = socket.socket()
+        bound_socket.bind(("127.0.0.1", 0))
+        port = bound_socket.getsockname()[1]
+    try:
+        monkeypatch.setattr(
+            "reana_workflow_controller.workflow_run_manager."
+            "JOB_CONTROLLER_CONTAINER_PORT",
+            port,
+        )
+        monkeypatch.setattr(
+            "reana_workflow_controller.workflow_run_manager."
+            "REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD",
+            2,
+        )
+        job = KubernetesWorkflowRunManager(
+            sample_serial_workflow_in_db
+        )._create_job_spec("run-batch-test")
+        job_controller = job.spec.template.spec.containers[1]
+        command = job_controller.lifecycle.pre_stop._exec.command
+        assert "timeout=1)" in command[2]
+        if status is None and not real_refusal:
+            refused = urllib.error.URLError(ConnectionRefusedError())
+            with patch(
+                "urllib.request.OpenerDirector.open", side_effect=refused
+            ), pytest.raises(SystemExit) as exit_info:
+                exec(command[2], {})
+            assert exit_info.value.code == exit_code
+        else:
+            assert subprocess.run(command, timeout=30).returncode == exit_code
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+        if bound_socket:
+            bound_socket.close()
