@@ -227,3 +227,20 @@ def test_invalid_runtime_name_stops_config_loading(monkeypatch, setting):
     finally:
         monkeypatch.undo()
         _reload_config()
+
+
+@pytest.mark.parametrize(
+    "env_value,expected,warns",
+    [(None, 1024, False), ("65536", 65536, False)]
+    + [("0", 1024, True), ("-5", 1024, True), ("1MiB", 1024, True)],
+)
+def test_get_positive_int_env_variable(monkeypatch, caplog, env_value, expected, warns):
+    """Fall back to the default for missing, invalid or non-positive values."""
+    if env_value is None:
+        monkeypatch.delenv("REANA_TEST_POSITIVE_INT", raising=False)
+    else:
+        monkeypatch.setenv("REANA_TEST_POSITIVE_INT", env_value)
+    with caplog.at_level("WARNING"):
+        value = config._get_positive_int_env_variable("REANA_TEST_POSITIVE_INT", 1024)
+    assert value == expected
+    assert ("REANA_TEST_POSITIVE_INT" in caplog.text) == warns

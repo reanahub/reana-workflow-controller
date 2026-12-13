@@ -691,6 +691,44 @@ def test_download_file_with_path(
         assert res.data == file_binary_content
 
 
+def test_download_dir_with_refused_file(
+    app,
+    session,
+    user0,
+    tmp_shared_volume_path,
+    cwl_workflow_with_name,
+):
+    """Report a file that cannot be downloaded before streaming starts."""
+    with app.test_client() as client:
+        res = client.post(
+            url_for("workflows.create_workflow"),
+            query_string={
+                "user": user0.id_,
+                "workspace_root_path": tmp_shared_volume_path,
+            },
+            content_type="application/json",
+            data=json.dumps(cwl_workflow_with_name),
+        )
+        workflow_uuid = json.loads(res.get_data(as_text=True)).get("workflow_id")
+        workflow = Session.query(Workflow).filter(Workflow.id_ == workflow_uuid).first()
+        results = os.path.join(workflow.workspace_path, "results")
+        os.makedirs(results)
+        with open(os.path.join(results, "result.txt"), "w") as f:
+            f.write("result")
+        os.symlink("result.txt", os.path.join(results, "link.txt"))
+
+        res = client.get(
+            url_for(
+                "workspaces.download_file",
+                workflow_id_or_name=workflow_uuid,
+                file_name="results",
+            ),
+            query_string={"user": user0.id_},
+        )
+        assert res.status_code == 400
+        assert "link.txt" in res.json["message"]
+
+
 def test_download_dir_or_wildcard(
     app, session, user0, tmp_shared_volume_path, cwl_workflow_with_name
 ):

@@ -7,6 +7,7 @@
 # under the terms of the MIT License; see LICENSE file for more details.
 """REANA-Workflow-Controller utility tests."""
 
+import errno
 import io
 import json
 import os
@@ -21,6 +22,8 @@ from zipfile import ZipFile
 
 import mock
 import pytest
+from reana_commons import workspace as reana_workspace
+from reana_commons.errors import REANAWorkspaceError
 from reana_db.database import Session
 from reana_db.models import (
     InteractiveSession,
@@ -378,6 +381,264 @@ def test_workspace_downloads_reject_empty_results(app, tmp_path, contents, patte
 
     with app.test_request_context("/?preview=false"), pytest.raises(NotFound):
         download_files_recursive_wildcard("workflow.1", tmp_path, pattern)
+
+
+def test_workspace_zip_download_is_streamed(app, tmp_path, monkeypatch):
+    """Stream zip downloads file by file instead of building them in memory."""
+    chunk_size = 256 * 1024
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DOWNLOAD_CHUNK_SIZE",
+        chunk_size,
+        raising=False,
+    )
+    files = {
+        "results/large.bin": os.urandom(4 * 1024 * 1024),
+        "results/small.txt": b"small result",
+        "results/empty.txt": b"",
+    }
+    for name, contents in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(contents)
+    open_file = reana_workspace.open_file
+    opened = []
+
+    def recording_open_file(workspace_path, path, *args, **kwargs):
+        opened.append(str(path))
+        return open_file(workspace_path, path, *args, **kwargs)
+
+    with app.test_request_context("/?preview=false"), mock.patch.object(
+        reana_workspace, "open_file", side_effect=recording_open_file
+    ):
+        response = download_files_recursive_wildcard(
+            "workflow.1", str(tmp_path), "results"
+        )
+        assert response.mimetype == "application/zip"
+        assert response.headers["Content-Disposition"].startswith(
+            "attachment; filename=download_workflow.1_results_"
+        )
+        # Every file is checked once before the response starts.
+        assert sorted(opened) == sorted(files)
+        opened.clear()
+        pieces = iter(response.response)
+        first_piece = next(piece for piece in pieces if piece)
+        # The first piece is streamed before the other files are opened again.
+        assert len(opened) == 1
+        remaining_pieces = [piece for piece in pieces if piece]
+        archive_bytes = first_piece + b"".join(remaining_pieces)
+
+    # The large file goes out in pieces of about the configured chunk size.
+    assert len(remaining_pieces) >= len(files["results/large.bin"]) // chunk_size
+    assert max(len(piece) for piece in remaining_pieces) < 2 * chunk_size
+
+    assert sorted(opened) == sorted(files)
+    with ZipFile(io.BytesIO(archive_bytes)) as archive:
+        assert archive.testzip() is None
+        for name, contents in files.items():
+            assert archive.read(name) == contents
+
+
+@pytest.mark.parametrize("pattern", ["results", "results/*"])
+def test_workspace_zip_download_file_limit(app, tmp_path, monkeypatch, pattern):
+    """Refuse zip downloads with too many files before the response starts."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DOWNLOAD_MAX_FILES", 2
+    )
+    (tmp_path / "results").mkdir()
+    for index in range(2):
+        (tmp_path / "results" / f"{index}.txt").write_text(str(index))
+
+    with app.test_request_context("/?preview=false"):
+        response = download_files_recursive_wildcard(
+            "workflow.1", str(tmp_path), pattern
+        )
+        archive_bytes = b"".join(response.response)
+        with ZipFile(io.BytesIO(archive_bytes)) as archive:
+            assert len(archive.namelist()) == 2
+
+        (tmp_path / "results" / "2.txt").write_text("2")
+        with pytest.raises(REANAWorkspaceError, match="more than 2 files"):
+            download_files_recursive_wildcard("workflow.1", str(tmp_path), pattern)
+
+
+class _CountingScandir:
+    """Wrap ``os.scandir()``, recording the entries listed and open listings."""
+
+    scandir = os.scandir
+    listed = []
+    open_listings = 0
+    max_open_listings = 0
+    on_entry = None
+
+    def __init__(self, path):
+        self._entries = self.scandir(path)
+        cls = type(self)
+        cls.open_listings += 1
+        cls.max_open_listings = max(cls.max_open_listings, cls.open_listings)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        entry = next(self._entries)
+        type(self).listed.append(entry.name)
+        if type(self).on_entry:
+            type(self).on_entry(entry)
+        return entry
+
+    def close(self):
+        if self._entries is not None:
+            self._entries.close()
+            self._entries = None
+            type(self).open_listings -= 1
+
+
+@pytest.fixture
+def counting_scandir(monkeypatch):
+    """Count the directory entries listed by the download helpers."""
+    counting = type("CountingScandir", (_CountingScandir,), {"listed": []})
+    monkeypatch.setattr("reana_workflow_controller.rest.utils.os.scandir", counting)
+    return counting
+
+
+def test_workspace_zip_download_stops_listing_at_file_limit(
+    app, tmp_path, monkeypatch, counting_scandir
+):
+    """Stop listing a directory at the first file over the limit."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DOWNLOAD_MAX_FILES", 2
+    )
+    (tmp_path / "results").mkdir()
+    for index in range(5):
+        (tmp_path / "results" / f"{index}.txt").write_text(str(index))
+
+    with app.test_request_context("/?preview=false"), pytest.raises(
+        REANAWorkspaceError, match="more than 2 files"
+    ):
+        download_files_recursive_wildcard("workflow.1", str(tmp_path), "results")
+    assert len(counting_scandir.listed) == 3
+    assert counting_scandir.open_listings == 0
+
+
+def test_workspace_zip_download_lists_depth_first(app, tmp_path, counting_scandir):
+    """Keep one open listing per level, however many directories there are."""
+    results = tmp_path / "results"
+    for index in range(50):
+        (results / f"empty-{index}").mkdir(parents=True)
+    (results / "a" / "b" / "c").mkdir(parents=True)
+    (results / "a" / "b" / "c" / "deep.txt").write_text("deep")
+    (results / "top.txt").write_text("top")
+
+    with app.test_request_context("/?preview=false"):
+        response = download_files_recursive_wildcard(
+            "workflow.1", str(tmp_path), "results"
+        )
+        archive_bytes = b"".join(response.response)
+    with ZipFile(io.BytesIO(archive_bytes)) as archive:
+        assert sorted(archive.namelist()) == [
+            "results/a/b/c/deep.txt",
+            "results/top.txt",
+        ]
+    # One listing for each of results, a, b and c at most.
+    assert counting_scandir.max_open_listings <= 4
+    assert counting_scandir.open_listings == 0
+
+
+def test_workspace_zip_download_refuses_swapped_directory(
+    app, tmp_path, counting_scandir
+):
+    """Refuse a directory replaced by a symbolic link while being listed."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    workspace_path = tmp_path / "workspace"
+    (workspace_path / "results" / "sub").mkdir(parents=True)
+    (workspace_path / "results" / "sub" / "result.txt").write_text("result")
+
+    def swap(entry):
+        if entry.name == "sub":
+            sub = workspace_path / "results" / "sub"
+            sub.rename(workspace_path / "results" / "moved")
+            sub.symlink_to(outside)
+
+    counting_scandir.on_entry = staticmethod(swap)
+    with app.test_request_context("/?preview=false"), pytest.raises(
+        REANAWorkspaceError, match="sub"
+    ):
+        download_files_recursive_wildcard("workflow.1", str(workspace_path), "results")
+    assert "secret.txt" not in counting_scandir.listed
+    assert counting_scandir.open_listings == 0
+
+
+@pytest.mark.parametrize("failing_listing", [1, 2])
+def test_workspace_zip_download_closes_directory_on_listing_error(
+    app, tmp_path, monkeypatch, failing_listing
+):
+    """Close a directory descriptor whose listing cannot be started."""
+    (tmp_path / "results" / "sub").mkdir(parents=True)
+    (tmp_path / "results" / "sub" / "result.txt").write_text("result")
+    scandir = os.scandir
+    descriptors = []
+
+    def failing_scandir(directory_fd):
+        descriptors.append(directory_fd)
+        if len(descriptors) == failing_listing:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return scandir(directory_fd)
+
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.os.scandir", failing_scandir
+    )
+    with app.test_request_context("/?preview=false"), pytest.raises(OSError):
+        download_files_recursive_wildcard("workflow.1", str(tmp_path), "results")
+    for directory_fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(directory_fd)
+
+
+def test_workspace_zip_download_refuses_linked_directory(app, tmp_path):
+    """Refuse a requested directory that is a symbolic link."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    workspace_path = tmp_path / "workspace"
+    workspace_path.mkdir()
+    (workspace_path / "results").symlink_to(outside)
+
+    with app.test_request_context("/?preview=false"), pytest.raises(
+        REANAWorkspaceError
+    ):
+        download_files_recursive_wildcard("workflow.1", str(workspace_path), "results")
+
+
+def test_workspace_zip_download_stops_matching_at_file_limit(
+    app, tmp_path, monkeypatch
+):
+    """Request at most one match over the limit from the pattern matching."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DOWNLOAD_MAX_FILES", 2
+    )
+    for index in range(5):
+        (tmp_path / f"{index}.txt").write_text(str(index))
+    glob = reana_workspace.glob
+    matched = []
+
+    def counting_glob(*args, **kwargs):
+        for path in glob(*args, **kwargs):
+            matched.append(path)
+            yield path
+
+    monkeypatch.setattr(reana_workspace, "glob", counting_glob)
+    with app.test_request_context("/?preview=false"), pytest.raises(
+        REANAWorkspaceError, match="more than 2 files"
+    ):
+        download_files_recursive_wildcard("workflow.1", str(tmp_path), "*.txt")
+    assert len(matched) == 3
 
 
 @pytest.fixture

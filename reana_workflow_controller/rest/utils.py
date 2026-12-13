@@ -18,23 +18,27 @@ import pprint
 import subprocess
 import traceback
 import time
+import unicodedata
 import zipfile
 import shutil
 from collections import OrderedDict
+from contextlib import closing
 from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import wraps
-from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional, Union
+from urllib.parse import quote
 from uuid import UUID
 
-from flask import jsonify, request, send_file
+from flask import Response, jsonify, request, send_file
 from git import Repo
 from kubernetes.client.rest import ApiException
 from reana_commons import workspace
 from reana_commons.config import WORKFLOW_TIME_FORMAT
+from reana_commons.errors import REANAWorkspaceError
 from reana_commons.k8s.secrets import UserSecretsStore
 from reana_commons.utils import (
     get_workflow_status_change_verb,
@@ -67,6 +71,8 @@ from reana_workflow_controller.config import (
     PREVIEWABLE_MIME_TYPE_PREFIXES,
     FORCE_GARBAGE_COLLECTION,
     WORKSPACE_DISPLAY_FILE_LIMIT,
+    WORKSPACE_DOWNLOAD_CHUNK_SIZE,
+    WORKSPACE_DOWNLOAD_MAX_FILES,
 )
 from reana_workflow_controller.consumer import _update_workflow_status
 from reana_workflow_controller.errors import (
@@ -592,6 +598,131 @@ def list_files_filter(
     )
 
 
+class _ZipStreamBuffer:
+    """Collect the bytes that ``zipfile`` writes, until they are streamed."""
+
+    def __init__(self):
+        self._chunks = []
+        self._position = 0
+
+    def write(self, data):
+        self._chunks.append(bytes(data))
+        self._position += len(data)
+        return len(data)
+
+    def tell(self):
+        return self._position
+
+    def flush(self):
+        pass
+
+    def take(self):
+        data = b"".join(self._chunks)
+        self._chunks = []
+        return data
+
+
+def _stream_zip_archive(workspace_path, relative_paths):
+    """Yield a zip archive of workspace files piece by piece.
+
+    The archive is never held in memory or on disk as a whole, so that large
+    downloads do not exhaust the resources of the workflow controller.
+    """
+    buffer = _ZipStreamBuffer()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for relative_path in relative_paths:
+            with workspace.open_file(workspace_path, relative_path, mode="rb") as f:
+                entry = zipfile.ZipInfo(
+                    str(relative_path), date_time=time.localtime()[:6]
+                )
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                entry.external_attr = 0o600 << 16
+                # A known size lets zipfile use ZIP64 for large files.
+                entry.file_size = os.fstat(f.fileno()).st_size
+                with archive.open(entry, "w") as destination:
+                    for chunk in iter(
+                        lambda: f.read(WORKSPACE_DOWNLOAD_CHUNK_SIZE), b""
+                    ):
+                        destination.write(chunk)
+                        yield buffer.take()
+            yield buffer.take()
+    yield buffer.take()
+
+
+def _scandir_or_close(directory_fd):
+    """List a directory descriptor, closing the descriptor if that fails."""
+    try:
+        return os.scandir(directory_fd)
+    except BaseException:
+        os.close(directory_fd)
+        raise
+
+
+def _iter_directory_files(workspace_path, dir_path):
+    """Yield the workspace-relative paths of the files below a directory.
+
+    Directories are opened through descriptors anchored at the workspace,
+    never following symbolic links, so that a running workflow cannot redirect
+    the listing outside of the workspace. They are listed incrementally and
+    depth first, so that memory grows with the depth of the tree, not with
+    the number of entries. As with ``os.walk()``, symbolic links to directories
+    are skipped, and other entries count as files. HTCondor staging
+    directories and files are skipped.
+    """
+    directory_flags = workspace.READ_SAFE_FLAGS | os.O_DIRECTORY
+    relative_dir = Path(dir_path).relative_to(workspace_path)
+    try:
+        root_fd = workspace.open_fd(workspace_path, relative_dir, directory_flags)
+    except OSError as error:
+        raise REANAWorkspaceError(
+            f"'{relative_dir}' cannot be downloaded: {error.strerror}"
+        ) from error
+    stack = [(root_fd, _scandir_or_close(root_fd), relative_dir)]
+    try:
+        while stack:
+            directory_fd, entries, relative_dir = stack[-1]
+            entry = next(entries, None)
+            if entry is None:
+                entries.close()
+                os.close(directory_fd)
+                stack.pop()
+                continue
+            relative_path = relative_dir / entry.name
+            if is_htcondor_file_transfer_path(relative_path):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                try:
+                    child_fd = os.open(entry.name, directory_flags, dir_fd=directory_fd)
+                except OSError as error:
+                    raise REANAWorkspaceError(
+                        f"'{relative_path}' cannot be downloaded: {error.strerror}"
+                    ) from error
+                stack.append((child_fd, _scandir_or_close(child_fd), relative_path))
+            elif not entry.is_dir():
+                yield relative_path
+    finally:
+        for directory_fd, entries, _ in stack:
+            entries.close()
+            os.close(directory_fd)
+
+
+def _attachment_filename(filename):
+    """Return the ``Content-Disposition`` filename options, as ``send_file`` does."""
+    try:
+        filename.encode("ascii")
+        return {"filename": filename}
+    except UnicodeEncodeError:
+        simple = (
+            unicodedata.normalize("NFKD", filename)
+            .encode("ascii", "ignore")
+            .decode("ascii")
+        )
+        return {
+            "filename": simple,
+            "filename*": "UTF-8''{}".format(quote(filename, safe="!#$&+^`|")),
+        }
+
+
 def download_files_recursive_wildcard(workflow_name, workspace_path, path_or_pattern):
     """Download file(s) matching the given path pattern from the workspace.
 
@@ -607,53 +738,46 @@ def download_files_recursive_wildcard(workflow_name, workspace_path, path_or_pat
     """
 
     def _send_zipped_dir_or_files(workflow_name, dir_path=None, file_paths=None):
-        """Wrap directory into a zip file in memory and send it to the client."""
+        """Stream a zip file of a directory or of several files to the client."""
         timestr = time.strftime("%Y-%m-%d-%H%M%S")
         filename = "download_{}_{}_{}.zip".format(
             workflow_name,
             os.path.basename(remove_upper_level_references(path_or_pattern)),
             timestr,
         )
-        memory_file = BytesIO()
-        with zipfile.ZipFile(memory_file, "w", zipfile.ZIP_DEFLATED) as zipf:
-            if dir_path:
-                if len(list(dir_path.iterdir())):
-                    for root, dirs, files in os.walk(dir_path):
-                        relative_root = Path(root).relative_to(Path(workspace_path))
-                        dirs[:] = [
-                            directory
-                            for directory in dirs
-                            if not is_htcondor_file_transfer_path(
-                                relative_root / directory
-                            )
-                        ]
-                        for file in files:
-                            relative_path = Path(root, file).relative_to(workspace_path)
-                            if is_htcondor_file_transfer_path(relative_path):
-                                continue
-                            with workspace.open_file(
-                                workspace_path, relative_path, mode="rb"
-                            ) as f:
-                                zipf.writestr(str(relative_path), f.read())
-                else:
-                    raise NotFound("The provided directory is empty.")
-            elif file_paths:
-                for path in file_paths:
-                    if is_htcondor_file_transfer_path(path):
-                        continue
-                    with workspace.open_file(workspace_path, path, mode="rb") as f:
-                        zipf.writestr(str(path), f.read())
-            else:
-                raise NotFound("The provided pattern does not match any file.")
-            if not zipf.namelist():
-                raise NotFound("The provided directory is empty.")
-        memory_file.seek(0)
-        return send_file(
-            memory_file,
-            download_name=filename,
-            as_attachment=True,
+        if dir_path:
+            with closing(_iter_directory_files(workspace_path, dir_path)) as files:
+                relative_paths = list(islice(files, WORKSPACE_DOWNLOAD_MAX_FILES + 1))
+        elif file_paths:
+            relative_paths = [
+                path for path in file_paths if not is_htcondor_file_transfer_path(path)
+            ]
+        else:
+            raise NotFound("The provided pattern does not match any file.")
+        if not relative_paths:
+            raise NotFound("The provided directory is empty.")
+        if len(relative_paths) > WORKSPACE_DOWNLOAD_MAX_FILES:
+            raise REANAWorkspaceError(
+                "The download would contain more than {} files. Please download "
+                "a smaller directory or use a more specific pattern.".format(
+                    WORKSPACE_DOWNLOAD_MAX_FILES
+                )
+            )
+        # Check that every file can be opened before the response starts, so
+        # that errors are still reported with their status code. The files are
+        # opened safely again while streaming, as they can change meanwhile.
+        for relative_path in relative_paths:
+            with workspace.open_file(workspace_path, relative_path, mode="rb"):
+                pass
+
+        response = Response(
+            _stream_zip_archive(workspace_path, relative_paths),
             mimetype="application/zip",
         )
+        response.headers.set(
+            "Content-Disposition", "attachment", **_attachment_filename(filename)
+        )
+        return response
 
     def _send_single_file(workspace_path: str, relative_file_path: str):
         """Send single file from directory to the client."""
@@ -681,13 +805,18 @@ def download_files_recursive_wildcard(workflow_name, workspace_path, path_or_pat
         return _send_zipped_dir_or_files(workflow_name, dir_path=full_path_dir)
 
     else:
-        paths = [
-            path
-            for path in workspace.glob(
-                workspace_path, path_or_pattern, include_dirs=False
+        paths = list(
+            islice(
+                (
+                    path
+                    for path in workspace.glob(
+                        workspace_path, path_or_pattern, include_dirs=False
+                    )
+                    if not is_htcondor_file_transfer_path(path)
+                ),
+                WORKSPACE_DOWNLOAD_MAX_FILES + 1,
             )
-            if not is_htcondor_file_transfer_path(path)
-        ]
+        )
         # if it's a single file, serve it directly
         if len(paths) == 1:
             relative_file_path = paths[0]

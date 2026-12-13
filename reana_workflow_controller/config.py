@@ -8,6 +8,7 @@
 
 """REANA Workflow Controller flask configuration."""
 
+import logging
 import os
 import json
 import re
@@ -765,6 +766,49 @@ def _parse_runtime_sessions_supplemental_groups(value: str | None) -> List[int]:
 
 WORKSPACE_DISPLAY_FILE_LIMIT = int(os.getenv("WORKSPACE_DISPLAY_FILE_LIMIT", "100000"))
 """Maximum number of file entries returned by workspace listing endpoints."""
+
+
+def _get_positive_int_env_variable(env_variable: str, default: int) -> int:
+    """Return a positive integer environment variable value, or the default.
+
+    Invalid values and values below 1 fall back to the default, with a warning.
+    """
+    env_value = os.getenv(env_variable)
+    if env_value is None:
+        return default
+    try:
+        value = int(env_value)
+    except ValueError:
+        value = 0
+    if value < 1:
+        logging.warning(
+            "Invalid %s=%r; it must be a positive integer, falling back to %s.",
+            env_variable,
+            env_value,
+            default,
+        )
+        return default
+    return value
+
+
+WORKSPACE_DOWNLOAD_CHUNK_SIZE = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DOWNLOAD_CHUNK_SIZE", 1024 * 1024
+)
+"""Bytes read from a workspace file at a time when streaming a zip download.
+
+It also bounds the memory that each download in progress uses for its file
+data. The default is 1 MiB.
+"""
+
+WORKSPACE_DOWNLOAD_MAX_FILES = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DOWNLOAD_MAX_FILES", 100000
+)
+"""Maximum number of files in one zip download of a directory or pattern.
+
+The workflow controller keeps a little information about every file of a zip
+download in memory, so this bounds that memory. The default is 100000, as for
+workspace listings.
+"""
 
 REANA_RUNTIME_FS_GROUP_CHANGE_POLICY = _parse_runtime_fs_group_change_policy(
     os.getenv("REANA_RUNTIME_FS_GROUP_CHANGE_POLICY")
