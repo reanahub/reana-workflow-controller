@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 from typing import List, Optional
 
 from flask import current_app
@@ -270,6 +271,17 @@ def _validate_interactive_session_image(type_: str, user_image: Optional[str]) -
         return image
 
 
+def _quote_engine_argument(value):
+    """Quote a value for the workflow engine command.
+
+    Paths can contain spaces, quotes or other special characters. The command
+    runs in a shell, so the value is shell-quoted, and Kubernetes expands
+    ``$(VAR)`` references and ``$$`` in container arguments before the shell
+    runs, so dollar signs are doubled.
+    """
+    return shlex.quote(value).replace("$", "$$")
+
+
 class WorkflowRunManager:
     """Interface which specifies how to manage workflow runs."""
 
@@ -284,7 +296,7 @@ class WorkflowRunManager:
                 "--workflow-uuid {id} "
                 "--workflow-workspace {workspace} "
                 "--workflow-json '{workflow_json}' "
-                "--workflow-file '{workflow_file}' "
+                "--workflow-file {workflow_file} "
                 "--workflow-parameters '{parameters}' "
                 "--operational-options '{options}' "
             ),
@@ -298,7 +310,7 @@ class WorkflowRunManager:
                 "--workflow-uuid {id} "
                 "--workflow-workspace {workspace} "
                 "--workflow-json '{workflow_json}' "
-                "--workflow-file '{workflow_file}' "
+                "--workflow-file {workflow_file} "
                 "--workflow-parameters '{parameters}' "
                 "--operational-options '{options}' "
             ),
@@ -324,7 +336,7 @@ class WorkflowRunManager:
                 "run-snakemake-workflow "
                 "--workflow-uuid {id} "
                 "--workflow-workspace {workspace} "
-                "--workflow-file '{workflow_file}' "
+                "--workflow-file {workflow_file} "
                 "--workflow-parameters '{parameters}' "
                 "--operational-options '{options}' "
             ),
@@ -388,13 +400,14 @@ class WorkflowRunManager:
         self, overwrite_input_parameters=None, overwrite_operational_options=None
     ):
         """Return the command to be run for a given workflow engine."""
+        workflow_file = self.workflow.reana_specification.get("workflow").get("file")
         return WorkflowRunManager.engine_mapping[self.workflow.type_]["command"].format(
             id=self.workflow.id_,
-            workspace=self.workflow.workspace_path,
+            workspace=_quote_engine_argument(self.workflow.workspace_path),
             workflow_json=base64.standard_b64encode(
                 json.dumps(self.workflow.get_specification()).encode()
             ),
-            workflow_file=self.workflow.reana_specification.get("workflow").get("file"),
+            workflow_file=_quote_engine_argument(workflow_file or ""),
             parameters=base64.standard_b64encode(
                 json.dumps(
                     self._get_merged_workflow_input_parameters(

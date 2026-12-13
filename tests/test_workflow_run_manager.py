@@ -10,6 +10,8 @@
 
 from __future__ import absolute_import, print_function
 
+import subprocess
+
 import pytest
 from kubernetes.client.rest import ApiException
 from mock import DEFAULT, Mock, patch
@@ -729,3 +731,69 @@ def test_create_job_spec_read_only_without_security_context(
     assert engine.security_context.read_only_root_filesystem is True
     assert engine.security_context.run_as_user is None
     assert sidecar.security_context is None
+
+
+def _expand_kubernetes_variables(value, environment):
+    """Expand a container argument the way Kubernetes does.
+
+    ``$$`` becomes ``$``, ``$(NAME)`` becomes the value of a defined variable,
+    and references to undefined variables are kept as they are.
+    """
+    expanded = []
+    position = 0
+    while position < len(value):
+        if value.startswith("$$", position):
+            expanded.append("$")
+            position += 2
+            continue
+        if value.startswith("$(", position):
+            end = value.find(")", position + 2)
+            name = value[position + 2 : end]
+            if end != -1 and name in environment:
+                expanded.append(environment[name])
+                position = end + 1
+                continue
+        expanded.append(value[position])
+        position += 1
+    return "".join(expanded)
+
+
+@pytest.mark.parametrize(
+    "workflow_file",
+    [
+        "workflow.yaml",
+        "John's workflow.yaml",
+        "workflow $(touch injected).yaml",
+        "results-$(SHARED_VOLUME_PATH)-$$.yaml",
+    ],
+)
+def test_workflow_engine_command_keeps_paths(
+    sample_yadage_workflow_in_db, mock_user_secrets, tmp_path, workflow_file
+):
+    """Pass the workflow file and workspace paths to the engine unchanged."""
+    workflow = sample_yadage_workflow_in_db
+    workflow.reana_specification["workflow"]["file"] = workflow_file
+    workflow.workspace_path = str(tmp_path / "work'space $HOME $(SHARED_VOLUME_PATH)")
+    job = KubernetesWorkflowRunManager(workflow)._create_job_spec("run-batch-test")
+    engine = job.spec.template.spec.containers[0]
+    assert engine.command == ["/bin/bash", "-c"]
+    environment = {env["name"]: env["value"] for env in engine.env if "value" in env}
+    assert "SHARED_VOLUME_PATH" in environment
+
+    # Expand the argument as Kubernetes does, then run it in a shell, with the
+    # engine replaced by a function that prints its arguments, one per line.
+    command = _expand_kubernetes_variables(engine.args[0], environment)
+    result = subprocess.run(
+        ["bash", "-c", 'run-yadage-workflow() { printf "%s\\n" "$@"; }; ' + command],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(tmp_path),
+    )
+    arguments = result.stdout.splitlines()
+    assert arguments[arguments.index("--workflow-file") + 1] == workflow_file
+    assert (
+        arguments[arguments.index("--workflow-workspace") + 1]
+        == workflow.workspace_path
+    )
+    assert not (tmp_path / "injected").exists()
