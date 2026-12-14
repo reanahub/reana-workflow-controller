@@ -12,15 +12,16 @@ import yaml
 
 from flask import current_app
 from kubernetes import client
+from kubernetes.client.rest import ApiException
 
 from reana_db.database import Session
-from reana_db.models import Service, ServiceStatus
-from reana_db.utils import _get_workflow_with_uuid_or_name
+from reana_db.models import Service, ServiceStatus, WorkflowService
 from reana_commons.config import (
     K8S_CERN_EOS_AVAILABLE,
     K8S_CERN_EOS_MOUNT_CONFIGURATION,
     K8S_USE_SECURITY_CONTEXT,
     KRB5_STATUS_FILE_LOCATION,
+    REANA_INFRASTRUCTURE_KUBERNETES_NAMESPACE,
     REANA_JOB_HOSTPATH_MOUNTS,
     REANA_WORKFLOW_UMASK,
     WORKFLOW_RUNTIME_USER_GID,
@@ -54,6 +55,91 @@ from reana_workflow_controller.k8s import (
     get_scratch_volume,
     limit_credential_cache_volumes,
 )
+
+DASK_SCHEDULER_PORT = 8786
+"""Port on which the Dask scheduler accepts clients and workers."""
+
+DASK_DASHBOARD_PORT = 8787
+"""Port of the Dask scheduler dashboard."""
+
+DASK_OPERATOR_POD_LABELS = {"app.kubernetes.io/name": "dask-kubernetes-operator"}
+"""Labels of the Dask operator pods, which scale and retire Dask workers."""
+
+WORKFLOW_POD_LABELS = (
+    "reana-run-batch-workflow-uuid",
+    "reana-run-job-workflow-uuid",
+    "reana-run-session-workflow-uuid",
+)
+"""Labels holding the workflow UUID of batch, job and session pods."""
+
+
+def get_dask_network_policy_name(workflow_id):
+    """Return the name of the network policy of the Dask cluster of a workflow.
+
+    Unlike the other Dask resource names, it holds the whole workflow UUID, so
+    that it cannot be the name of the policy of another workflow.
+    """
+    return f"reana-run-dask-{workflow_id}"
+
+
+def build_dask_network_policy(workflow_id, user_id):
+    """Build the network policy of the Dask cluster of a workflow.
+
+    The scheduler and the workers accept connections only from the pods of
+    the same Dask cluster and of the same workflow, and from the Dask
+    operator. The scheduler dashboard stays reachable from anywhere, as it is
+    through its ingress. Dask pods are recognised by the workflow UUID label
+    that the Dask operator copies from the cluster. The policy takes effect
+    where the cluster network plugin enforces network policies.
+    """
+    cluster_pods = client.V1LabelSelector(
+        match_labels={"reana-run-dask-workflow-uuid": str(workflow_id)}
+    )
+    workflow_pods = [
+        client.V1NetworkPolicyPeer(
+            pod_selector=client.V1LabelSelector(match_labels={label: str(workflow_id)})
+        )
+        for label in WORKFLOW_POD_LABELS
+    ]
+    dask_operator = client.V1NetworkPolicyPeer(
+        namespace_selector=client.V1LabelSelector(
+            match_labels={
+                "kubernetes.io/metadata.name": REANA_INFRASTRUCTURE_KUBERNETES_NAMESPACE
+            }
+        ),
+        pod_selector=client.V1LabelSelector(match_labels=DASK_OPERATOR_POD_LABELS),
+    )
+
+    def tcp_ports(*ports):
+        return [client.V1NetworkPolicyPort(port=port, protocol="TCP") for port in ports]
+
+    return client.V1NetworkPolicy(
+        api_version="networking.k8s.io/v1",
+        kind="NetworkPolicy",
+        metadata=client.V1ObjectMeta(
+            name=get_dask_network_policy_name(workflow_id),
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            labels={
+                "user-uuid": str(user_id),
+                "reana-run-dask-workflow-uuid": str(workflow_id),
+            },
+        ),
+        spec=client.V1NetworkPolicySpec(
+            pod_selector=cluster_pods,
+            policy_types=["Ingress"],
+            ingress=[
+                client.V1NetworkPolicyIngressRule(
+                    _from=[client.V1NetworkPolicyPeer(pod_selector=cluster_pods)]
+                    + workflow_pods
+                ),
+                client.V1NetworkPolicyIngressRule(
+                    _from=[dask_operator],
+                    ports=tcp_ports(DASK_SCHEDULER_PORT, DASK_DASHBOARD_PORT),
+                ),
+                client.V1NetworkPolicyIngressRule(ports=tcp_ports(DASK_DASHBOARD_PORT)),
+            ],
+        ),
+    )
 
 
 def _restricted_pod_security_context(kubernetes_uid: int) -> dict:
@@ -167,9 +253,14 @@ class DaskResourceManager:
 
     def create_dask_resources(self):
         """Create necessary Dask resources for the workflow."""
+        cluster_created = False
         try:
             self._prepare_cluster()
-            self._create_dask_cluster()
+            # The policy exists before the pods it applies to.
+            self._create_network_policy()
+            cluster = self._create_dask_cluster()
+            cluster_created = True
+            self._attach_network_policy(cluster)
 
             if DASK_AUTOSCALER_ENABLED:
                 self._prepare_autoscaler()
@@ -180,8 +271,13 @@ class DaskResourceManager:
 
         except Exception as e:
             logging.error(
-                f"An error occured while trying to create dask cluster, now deleting the cluster... Error message:\n{e}"
+                f"An error occured while trying to create dask cluster. Error message:\n{e}"
             )
+            # Delete only a cluster created here, as Dask resource names are
+            # shared by workflows whose UUIDs start alike, and an existing
+            # cluster may be running.
+            if not cluster_created:
+                return
             try:
                 delete_dask_cluster(self.workflow_id, self.user_id)
             except Exception:
@@ -684,15 +780,81 @@ class DaskResourceManager:
             rucio_config_container
         )
 
-    def _create_dask_cluster(self):
-        """Create Dask cluster resource."""
+    def _create_network_policy(self):
+        """Create the network policy of the Dask cluster.
+
+        An existing policy of the workflow, left by an earlier attempt or
+        attached to its running cluster, is replaced, keeping its owner.
+        """
+        policy = build_dask_network_policy(self.workflow_id, self.user_id)
         try:
-            current_k8s_custom_objects_api_client.create_namespaced_custom_object(
-                group="kubernetes.dask.org",
-                version="v1",
-                plural="daskclusters",
+            current_k8s_networking_api_client.create_namespaced_network_policy(
+                namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE, body=policy
+            )
+            return
+        except ApiException as error:
+            if error.status != 409:
+                raise
+        existing_policy = (
+            current_k8s_networking_api_client.read_namespaced_network_policy(
+                name=policy.metadata.name, namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE
+            )
+        )
+        policy.metadata.resource_version = existing_policy.metadata.resource_version
+        policy.metadata.owner_references = existing_policy.metadata.owner_references
+        current_k8s_networking_api_client.replace_namespaced_network_policy(
+            name=policy.metadata.name,
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            body=policy,
+        )
+
+    def _attach_network_policy(self, cluster):
+        """Make the Dask cluster own its network policy, deleting both together.
+
+        Failing to do so leaves the policy behind after the cluster, which is
+        logged and does not affect the cluster.
+        """
+        cluster_uid = ((cluster or {}).get("metadata") or {}).get("uid")
+        policy_name = get_dask_network_policy_name(self.workflow_id)
+        try:
+            if not cluster_uid:
+                raise ValueError("The created Dask cluster has no UID.")
+            policy = current_k8s_networking_api_client.read_namespaced_network_policy(
+                name=policy_name, namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE
+            )
+            policy.metadata.owner_references = [
+                client.V1OwnerReference(
+                    api_version="kubernetes.dask.org/v1",
+                    kind="DaskCluster",
+                    name=self.cluster_name,
+                    uid=cluster_uid,
+                )
+            ]
+            current_k8s_networking_api_client.replace_namespaced_network_policy(
+                name=policy_name,
                 namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-                body=self.cluster_body,
+                body=policy,
+            )
+        except Exception:
+            logging.exception(
+                f"Could not attach network policy {policy_name} to its Dask "
+                "cluster, so it will not be deleted with the cluster."
+            )
+
+    def _create_dask_cluster(self):
+        """Create Dask cluster resource.
+
+        :return: The created Dask cluster resource.
+        """
+        try:
+            return (
+                current_k8s_custom_objects_api_client.create_namespaced_custom_object(
+                    group="kubernetes.dask.org",
+                    version="v1",
+                    plural="daskclusters",
+                    namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+                    body=self.cluster_body,
+                )
             )
         except Exception as e:
             logging.exception(
@@ -725,69 +887,52 @@ def requires_dask(workflow):
 
 
 def delete_dask_cluster(workflow_id, user_id) -> None:
-    """Delete the Dask cluster resources."""
+    """Delete the Dask cluster resources.
+
+    Dask resource names are shared by workflows whose UUIDs start alike, so the
+    resources are left alone when the Dask cluster of the name belongs to
+    another workflow. The network policy is deleted only once the cluster is.
+    """
+    workflow_id = str(workflow_id)
     errors = []  # Collect errors during deletion attempts
 
-    try:
-        current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
-            group="kubernetes.dask.org",
-            version="v1",
-            plural="daskclusters",
-            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-            name=get_dask_component_name(workflow_id, "cluster"),
-        )
-        logging.info(f"Dask cluster for workflow {workflow_id} deleted successfully.")
-    except Exception as e:
-        errors.append(f"Error deleting Dask cluster for workflow {workflow_id}: {e}")
-
-    if DASK_AUTOSCALER_ENABLED:
+    def attempt(description, step):
+        """Run a deletion step, collecting its error."""
         try:
-            current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
-                group="kubernetes.dask.org",
-                version="v1",
-                plural="daskautoscalers",
-                namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-                name=get_dask_component_name(workflow_id, "autoscaler"),
-            )
-            logging.info(
-                f"Dask autoscaler for workflow {workflow_id} deleted successfully."
-            )
+            step(workflow_id)
         except Exception as e:
-            errors.append(
-                f"Error deleting Dask autoscaler for workflow {workflow_id}: {e}"
-            )
-
-    if TRAEFIK_ENABLED or TRAEFIK_EXTERNAL:
-        try:
-            delete_dask_dashboard_ingress(workflow_id)
-            logging.info(
-                f"Dask dashboard ingress for workflow {workflow_id} deleted successfully."
-            )
-        except Exception as e:
-            errors.append(
-                f"Error deleting Dask dashboard ingress for workflow {workflow_id}: {e}"
-            )
+            errors.append(f"Error {description} for workflow {workflow_id}: {e}")
+            return False
+        return True
 
     try:
-        dask_service = (
-            Session.query(Service)
-            .filter_by(
-                name=get_dask_component_name(workflow_id, "database_model_service")
-            )
-            .one_or_none()
-        )
-        if dask_service:
-            workflow = _get_workflow_with_uuid_or_name(str(workflow_id), user_id)
-            dask_service.status = ServiceStatus.deleted
-            Session.object_session(workflow).commit()
-            logging.info(
-                f"Dask service model for workflow {workflow_id} status updated to 'deleted' in database."
+        cluster_workflow_id = _get_dask_cluster_workflow_id(workflow_id)
+    except Exception as e:
+        errors.append(f"Error reading Dask cluster for workflow {workflow_id}: {e}")
+        owned = cluster_deleted = False
+    else:
+        # A cluster without the label was created before it was introduced.
+        owned = cluster_workflow_id in (None, workflow_id, "")
+        if cluster_workflow_id is None:
+            cluster_deleted = True
+        elif owned:
+            cluster_deleted = attempt("deleting Dask cluster", _delete_dask_cluster)
+        else:
+            cluster_deleted = True
+            logging.warning(
+                f"Dask cluster for workflow {workflow_id} belongs to workflow "
+                f"{cluster_workflow_id}, leaving its resources alone."
             )
 
-    except Exception as e:
-        errors.append(
-            f"Error updating Dask Service model status in database for workflow {workflow_id}: {e}"
-        )
+    if cluster_deleted:
+        attempt("deleting Dask network policy", _delete_unattached_dask_network_policy)
+    if owned and DASK_AUTOSCALER_ENABLED:
+        attempt("deleting Dask autoscaler", _delete_dask_autoscaler)
+    if owned and (TRAEFIK_ENABLED or TRAEFIK_EXTERNAL):
+        attempt("deleting Dask dashboard ingress", delete_dask_dashboard_ingress)
+    attempt(
+        "updating Dask Service model status in database", _mark_dask_service_deleted
+    )
 
     # Raise collected errors if any
     if errors:
@@ -795,6 +940,101 @@ def delete_dask_cluster(workflow_id, user_id) -> None:
         raise RuntimeError(
             "Errors occurred during resource deletion:\n" + "\n".join(errors)
         )
+
+
+def _get_dask_cluster_workflow_id(workflow_id):
+    """Return the workflow UUID label of the Dask cluster named after a workflow.
+
+    :return: The label value, an empty string for a cluster without the label,
+        or None if no Dask cluster of this name exists.
+    """
+    try:
+        cluster = current_k8s_custom_objects_api_client.get_namespaced_custom_object(
+            group="kubernetes.dask.org",
+            version="v1",
+            plural="daskclusters",
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            name=get_dask_component_name(workflow_id, "cluster"),
+        )
+    except ApiException as error:
+        if error.status == 404:
+            return None
+        raise
+    labels = (cluster.get("metadata") or {}).get("labels") or {}
+    return labels.get("reana-run-dask-workflow-uuid", "")
+
+
+def _delete_dask_cluster(workflow_id):
+    """Delete the Dask cluster of a workflow."""
+    current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
+        group="kubernetes.dask.org",
+        version="v1",
+        plural="daskclusters",
+        namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+        name=get_dask_component_name(workflow_id, "cluster"),
+    )
+    logging.info(f"Dask cluster for workflow {workflow_id} deleted successfully.")
+
+
+def _delete_dask_autoscaler(workflow_id):
+    """Delete the Dask autoscaler of a workflow."""
+    current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
+        group="kubernetes.dask.org",
+        version="v1",
+        plural="daskautoscalers",
+        namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+        name=get_dask_component_name(workflow_id, "autoscaler"),
+    )
+    logging.info(f"Dask autoscaler for workflow {workflow_id} deleted successfully.")
+
+
+def _mark_dask_service_deleted(workflow_id):
+    """Mark the Dask service of a workflow as deleted in the database."""
+    dask_service = (
+        Session.query(Service)
+        .join(WorkflowService, WorkflowService.service_id == Service.id_)
+        .filter(
+            Service.name
+            == get_dask_component_name(workflow_id, "database_model_service"),
+            WorkflowService.workflow_id == workflow_id,
+        )
+        .one_or_none()
+    )
+    if dask_service:
+        dask_service.status = ServiceStatus.deleted
+        Session.object_session(dask_service).commit()
+        logging.info(
+            f"Dask service model for workflow {workflow_id} status updated to 'deleted' in database."
+        )
+
+
+def _delete_unattached_dask_network_policy(workflow_id):
+    """Delete the network policy of a Dask cluster if it is not attached to it.
+
+    An attached policy is deleted together with its cluster. A policy that
+    could not be attached is deleted here, which needs the permission to
+    delete network policies; without it, the policy is left behind.
+    """
+    policy_name = get_dask_network_policy_name(workflow_id)
+    try:
+        policy = current_k8s_networking_api_client.read_namespaced_network_policy(
+            name=policy_name, namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE
+        )
+        if policy.metadata.owner_references:
+            return
+        current_k8s_networking_api_client.delete_namespaced_network_policy(
+            name=policy_name, namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE
+        )
+    except ApiException as error:
+        if error.status == 404:
+            return
+        if error.status == 403:
+            logging.warning(
+                f"Network policy {policy_name} is left behind, as REANA may not "
+                "delete network policies."
+            )
+            return
+        raise
 
 
 def create_dask_dashboard_ingress(workflow_id, user_id):

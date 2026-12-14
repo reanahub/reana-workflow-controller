@@ -8,6 +8,9 @@ import pytest
 from uuid import uuid4
 
 from flask import current_app
+from kubernetes import client
+from kubernetes.client import ApiClient
+from kubernetes.client.rest import ApiException
 from mock import patch, MagicMock
 
 from reana_commons.config import (
@@ -16,8 +19,15 @@ from reana_commons.config import (
     WORKFLOW_RUNTIME_USER_UID,
 )
 
+from reana_db.models import Service, ServiceStatus, ServiceType
+
 from reana_workflow_controller.config import REANA_RUNTIME_FS_GROUP_CHANGE_POLICY
-from reana_workflow_controller.dask import create_dask_dashboard_ingress, requires_dask
+from reana_workflow_controller.dask import (
+    build_dask_network_policy,
+    create_dask_dashboard_ingress,
+    delete_dask_cluster,
+    requires_dask,
+)
 
 
 @pytest.mark.parametrize(
@@ -170,8 +180,12 @@ def test_create_dask_resources_cleanup_error_is_swallowed(dask_resource_manager)
         dask_resource_manager,
         "_prepare_cluster",
     ), patch.object(
+        dask_resource_manager, "_create_network_policy"
+    ), patch.object(dask_resource_manager, "_create_dask_cluster"), patch.object(
+        dask_resource_manager, "_attach_network_policy"
+    ), patch.object(
         dask_resource_manager,
-        "_create_dask_cluster",
+        "_create_dask_autoscaler",
         side_effect=Exception("CRD not found"),
     ), patch(
         "reana_workflow_controller.dask.delete_dask_cluster",
@@ -187,6 +201,10 @@ def test_create_dask_resources(dask_resource_manager):
     with patch.object(
         dask_resource_manager, "_prepare_cluster"
     ) as mock_prepare_cluster, patch.object(
+        dask_resource_manager, "_create_network_policy"
+    ), patch.object(
+        dask_resource_manager, "_attach_network_policy"
+    ), patch.object(
         dask_resource_manager, "_create_dask_cluster"
     ) as mock_create_cluster, patch.object(
         dask_resource_manager, "_create_dask_autoscaler"
@@ -834,3 +852,341 @@ def test_prepare_cluster_disables_api_token_and_service_links(dask_resource_mana
         pod_spec = dask_resource_manager.cluster_body["spec"][component]["spec"]
         assert pod_spec["automountServiceAccountToken"] is False
         assert pod_spec["enableServiceLinks"] is False
+
+
+WORKFLOW_ID = "9eef9a08-5629-420d-8e97-29d498d88e20"
+POLICY_NAME = f"reana-run-dask-{WORKFLOW_ID}"
+
+
+def test_build_dask_network_policy(monkeypatch):
+    """Admit only the cluster, the workflow and the operator, except to the dashboard."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.dask.REANA_RUNTIME_KUBERNETES_NAMESPACE",
+        "reana-runtime",
+    )
+    monkeypatch.setattr(
+        "reana_workflow_controller.dask.REANA_INFRASTRUCTURE_KUBERNETES_NAMESPACE",
+        "reana-infrastructure",
+    )
+    policy = ApiClient().sanitize_for_serialization(
+        build_dask_network_policy(WORKFLOW_ID, "user-123")
+    )
+    dask_pods = {"matchLabels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}
+
+    assert policy["metadata"]["name"] == POLICY_NAME
+    assert policy["metadata"]["namespace"] == "reana-runtime"
+    assert policy["metadata"]["labels"]["reana-run-dask-workflow-uuid"] == WORKFLOW_ID
+    assert policy["spec"]["podSelector"] == dask_pods
+    assert policy["spec"]["policyTypes"] == ["Ingress"]
+    peers_rule, operator_rule, dashboard_rule = policy["spec"]["ingress"]
+
+    assert peers_rule == {
+        "from": [
+            {"podSelector": dask_pods},
+            {
+                "podSelector": {
+                    "matchLabels": {"reana-run-batch-workflow-uuid": WORKFLOW_ID}
+                }
+            },
+            {
+                "podSelector": {
+                    "matchLabels": {"reana-run-job-workflow-uuid": WORKFLOW_ID}
+                }
+            },
+            {
+                "podSelector": {
+                    "matchLabels": {"reana-run-session-workflow-uuid": WORKFLOW_ID}
+                }
+            },
+        ]
+    }
+    assert operator_rule == {
+        "from": [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {
+                        "kubernetes.io/metadata.name": "reana-infrastructure"
+                    }
+                },
+                "podSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "dask-kubernetes-operator"
+                    }
+                },
+            }
+        ],
+        "ports": [{"port": 8786, "protocol": "TCP"}, {"port": 8787, "protocol": "TCP"}],
+    }
+    assert dashboard_rule == {"ports": [{"port": 8787, "protocol": "TCP"}]}
+
+
+def _existing_policy(resource_version="42", owner_uid=None):
+    """Return a network policy as read from Kubernetes."""
+    policy = build_dask_network_policy(WORKFLOW_ID, "user-123")
+    policy.metadata.resource_version = resource_version
+    if owner_uid:
+        policy.metadata.owner_references = [
+            client.V1OwnerReference(
+                api_version="kubernetes.dask.org/v1",
+                kind="DaskCluster",
+                name="reana-run-dask-9eef9a08",
+                uid=owner_uid,
+            )
+        ]
+    return policy
+
+
+@pytest.fixture
+def kubernetes_api():
+    """Mock the Kubernetes APIs used for Dask clusters, recording the call order."""
+    api = MagicMock()
+    with patch(
+        "reana_workflow_controller.dask.current_k8s_networking_api_client",
+        api.networking,
+    ), patch(
+        "reana_workflow_controller.dask.current_k8s_custom_objects_api_client",
+        api.custom_objects,
+    ):
+        api.custom_objects.create_namespaced_custom_object.return_value = {
+            "metadata": {"uid": "cluster-uid"}
+        }
+        api.custom_objects.get_namespaced_custom_object.return_value = {
+            "metadata": {"labels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}
+        }
+        api.networking.read_namespaced_network_policy.side_effect = (
+            lambda name, namespace: _existing_policy()
+        )
+        yield api
+
+
+@pytest.fixture
+def create_resources(dask_resource_manager, kubernetes_api):
+    """Create the Dask resources, returning the mocked cleanup function."""
+
+    def create():
+        with patch.object(dask_resource_manager, "_prepare_cluster"), patch(
+            "reana_workflow_controller.dask.create_dask_dashboard_ingress"
+        ), patch("reana_workflow_controller.dask.delete_dask_cluster") as delete:
+            dask_resource_manager.create_dask_resources()
+        return delete
+
+    return create
+
+
+def test_create_dask_resources_creates_network_policy_first(
+    create_resources, kubernetes_api
+):
+    """Create the network policy before the cluster, then attach it to the cluster."""
+    create_resources().assert_not_called()
+
+    calls = [name for name, _, _ in kubernetes_api.mock_calls]
+    assert calls.index("networking.create_namespaced_network_policy") < calls.index(
+        "custom_objects.create_namespaced_custom_object"
+    )
+    attached = kubernetes_api.networking.replace_namespaced_network_policy.call_args
+    assert attached.kwargs["name"] == POLICY_NAME
+    (owner,) = attached.kwargs["body"].metadata.owner_references
+    assert (owner.kind, owner.name, owner.uid) == (
+        "DaskCluster",
+        "reana-run-dask-9eef9a08",
+        "cluster-uid",
+    )
+
+
+def test_create_dask_resources_requires_the_network_policy(
+    create_resources, kubernetes_api
+):
+    """Create no Dask cluster and delete nothing when the policy cannot be created."""
+    kubernetes_api.networking.create_namespaced_network_policy.side_effect = (
+        ApiException(status=403)
+    )
+    create_resources().assert_not_called()
+    kubernetes_api.custom_objects.create_namespaced_custom_object.assert_not_called()
+
+
+def test_create_dask_resources_keeps_an_existing_cluster(
+    create_resources, kubernetes_api
+):
+    """Delete nothing when a Dask cluster of the same name exists already."""
+    kubernetes_api.custom_objects.create_namespaced_custom_object.side_effect = (
+        ApiException(status=409)
+    )
+    create_resources().assert_not_called()
+
+
+def test_create_dask_resources_deletes_a_cluster_it_created(
+    create_resources, kubernetes_api
+):
+    """Delete the created Dask cluster when a later resource cannot be created."""
+    kubernetes_api.custom_objects.create_namespaced_custom_object.side_effect = [
+        {"metadata": {"uid": "cluster-uid"}},
+        ApiException(status=500),
+    ]
+    create_resources().assert_called_once_with(WORKFLOW_ID, "user-123")
+
+
+def test_create_network_policy_replaces_a_policy_of_the_workflow(
+    dask_resource_manager, kubernetes_api
+):
+    """Replace an existing policy of the workflow, keeping its owner."""
+    kubernetes_api.networking.create_namespaced_network_policy.side_effect = (
+        ApiException(status=409)
+    )
+    kubernetes_api.networking.read_namespaced_network_policy.side_effect = (
+        lambda name, namespace: _existing_policy("42", owner_uid="running-cluster")
+    )
+    dask_resource_manager._create_network_policy()
+
+    replaced = kubernetes_api.networking.replace_namespaced_network_policy.call_args
+    assert replaced.kwargs["name"] == POLICY_NAME
+    assert replaced.kwargs["body"].metadata.resource_version == "42"
+    (owner,) = replaced.kwargs["body"].metadata.owner_references
+    assert owner.uid == "running-cluster"
+
+
+@pytest.mark.parametrize(
+    "created_cluster, replace_error",
+    [({}, None), ({"metadata": {"uid": "cluster-uid"}}, ApiException(status=403))],
+)
+def test_attach_network_policy_failure_keeps_the_cluster(
+    create_resources, kubernetes_api, created_cluster, replace_error
+):
+    """Log a failure to attach the network policy without failing the cluster."""
+    kubernetes_api.custom_objects.create_namespaced_custom_object.return_value = (
+        created_cluster
+    )
+    kubernetes_api.networking.replace_namespaced_network_policy.side_effect = (
+        replace_error
+    )
+    create_resources().assert_not_called()
+    if not created_cluster:
+        kubernetes_api.networking.replace_namespaced_network_policy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "owner_uid, delete_error, deleted",
+    [
+        (None, None, True),
+        ("cluster-uid", None, False),
+        (None, ApiException(status=403), True),
+        (None, ApiException(status=404), True),
+    ],
+)
+def test_delete_dask_cluster_deletes_an_unattached_network_policy(
+    app, kubernetes_api, owner_uid, delete_error, deleted
+):
+    """Delete a network policy not attached to its cluster, which deletes it otherwise."""
+    kubernetes_api.networking.read_namespaced_network_policy.side_effect = (
+        lambda name, namespace: _existing_policy(owner_uid=owner_uid)
+    )
+    kubernetes_api.networking.delete_namespaced_network_policy.side_effect = (
+        delete_error
+    )
+    delete_dask_cluster(WORKFLOW_ID, "user-123")
+
+    delete_policy = kubernetes_api.networking.delete_namespaced_network_policy
+    assert delete_policy.called == deleted
+    if deleted:
+        assert delete_policy.call_args.kwargs["name"] == POLICY_NAME
+
+
+def test_delete_dask_cluster_reports_network_policy_errors(app, kubernetes_api):
+    """Report errors deleting the network policy other than missing permissions."""
+    kubernetes_api.networking.read_namespaced_network_policy.side_effect = ApiException(
+        status=500
+    )
+    with pytest.raises(RuntimeError, match="network policy"):
+        delete_dask_cluster(WORKFLOW_ID, "user-123")
+
+
+def _deleted_kinds(kubernetes_api):
+    """Return the kinds of Dask resources and network policies deleted."""
+    deleted = {
+        call.kwargs["plural"]
+        for call in kubernetes_api.custom_objects.delete_namespaced_custom_object.call_args_list
+    }
+    if kubernetes_api.networking.delete_namespaced_network_policy.called:
+        deleted.add("networkpolicies")
+    return deleted
+
+
+@pytest.mark.parametrize(
+    "cluster, owned, deleted",
+    [
+        (
+            {"metadata": {"labels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}},
+            True,
+            {"daskclusters", "daskautoscalers", "networkpolicies"},
+        ),
+        (
+            {"metadata": {}},
+            True,
+            {"daskclusters", "daskautoscalers", "networkpolicies"},
+        ),
+        (ApiException(status=404), True, {"daskautoscalers", "networkpolicies"}),
+        (
+            {"metadata": {"labels": {"reana-run-dask-workflow-uuid": str(uuid4())}}},
+            False,
+            {"networkpolicies"},
+        ),
+    ],
+)
+def test_delete_dask_cluster_leaves_clusters_of_other_workflows(
+    app, kubernetes_api, monkeypatch, cluster, owned, deleted
+):
+    """Delete the resources of the cluster only if it belongs to the workflow."""
+    monkeypatch.setattr("reana_workflow_controller.dask.DASK_AUTOSCALER_ENABLED", True)
+    monkeypatch.setattr("reana_workflow_controller.dask.TRAEFIK_ENABLED", True)
+    if isinstance(cluster, Exception):
+        kubernetes_api.custom_objects.get_namespaced_custom_object.side_effect = cluster
+    else:
+        kubernetes_api.custom_objects.get_namespaced_custom_object.return_value = (
+            cluster
+        )
+    with patch(
+        "reana_workflow_controller.dask.delete_dask_dashboard_ingress"
+    ) as delete_ingress:
+        delete_dask_cluster(WORKFLOW_ID, "user-123")
+    assert _deleted_kinds(kubernetes_api) == deleted
+    assert delete_ingress.called == owned
+
+
+@pytest.mark.parametrize(
+    "read_error, delete_error",
+    [(ApiException(status=500), None), (None, ApiException(status=500))],
+)
+def test_delete_dask_cluster_keeps_the_policy_of_a_remaining_cluster(
+    app, kubernetes_api, read_error, delete_error
+):
+    """Keep the network policy while the cluster may still exist."""
+    kubernetes_api.custom_objects.get_namespaced_custom_object.side_effect = read_error
+    kubernetes_api.custom_objects.delete_namespaced_custom_object.side_effect = (
+        delete_error
+    )
+    with pytest.raises(RuntimeError, match="Dask cluster"):
+        delete_dask_cluster(WORKFLOW_ID, "user-123")
+    kubernetes_api.networking.read_namespaced_network_policy.assert_not_called()
+    kubernetes_api.networking.delete_namespaced_network_policy.assert_not_called()
+
+
+def test_delete_dask_cluster_marks_the_service_of_the_workflow(
+    session, kubernetes_api, sample_serial_workflow_in_db
+):
+    """Mark as deleted only the Dask service of the workflow."""
+    workflow = sample_serial_workflow_in_db
+    name = f"dask-service-{str(workflow.id_).split('-')[0]}"
+    services = [
+        Service(
+            name=name, uri=uri, type_=ServiceType.dask, status=ServiceStatus.created
+        )
+        for uri in ("first", "second")
+    ]
+    workflow.services.append(services[0])
+    session.add_all(services)
+    session.commit()
+
+    delete_dask_cluster(workflow.id_, workflow.owner_id)
+    assert [service.status for service in services] == [
+        ServiceStatus.deleted,
+        ServiceStatus.created,
+    ]

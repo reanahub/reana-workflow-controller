@@ -164,7 +164,13 @@ def _update_workflow_status(workflow, status, logs):
                 workflow.logs += "Workflow engine logs could not be retrieved.\n"
 
             if requires_dask(workflow):
-                delete_dask_cluster(workflow.id_, workflow.owner_id)
+                # Clean up the workflow job even if Dask resources remain.
+                try:
+                    delete_dask_cluster(workflow.id_, workflow.owner_id)
+                except Exception:
+                    logging.exception(
+                        f"Could not clean up Dask resources for workflow {workflow.id_}."
+                    )
 
             if RunStatus.should_cleanup_job(status):
                 try:

@@ -21,6 +21,7 @@ from reana_workflow_controller.consumer import (
     JobStatusConsumer,
     _get_workflow_engine_pod_logs,
     _update_commit_status,
+    _update_workflow_status,
 )
 
 
@@ -150,3 +151,25 @@ def test_update_commit_status_without_token(session, sample_serial_workflow_in_d
         _update_commit_status(workflow, RunStatus.finished)
         fetch_mock.assert_called_once_with(workflow.owner_id)
         post_mock.assert_not_called()
+
+
+def test_update_workflow_status_deletes_the_job_despite_dask_errors(
+    session, sample_serial_workflow_in_db
+):
+    """Delete the workflow job even when its Dask resources cannot be deleted."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    with patch(
+        "reana_workflow_controller.consumer.requires_dask", return_value=True
+    ), patch(
+        "reana_workflow_controller.consumer.delete_dask_cluster",
+        side_effect=RuntimeError("Errors occurred during resource deletion"),
+    ), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch(
+        "reana_workflow_controller.consumer._delete_workflow_job"
+    ) as delete_workflow_job:
+        _update_workflow_status(workflow, RunStatus.failed, "")
+    delete_workflow_job.assert_called_once_with(workflow)
