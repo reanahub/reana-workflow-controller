@@ -9,12 +9,14 @@
 """REANA Workflow Controller workflows REST API."""
 
 import difflib
+import errno
 import gc
 import json
 import logging
 import mimetypes
 import os
 import pprint
+import stat
 import subprocess
 import traceback
 import time
@@ -28,7 +30,6 @@ from fnmatch import fnmatchcase
 from functools import wraps
 from itertools import islice
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional, Union
 from urllib.parse import quote
 from uuid import UUID
@@ -70,6 +71,9 @@ from reana_workflow_controller.config import (
     REANA_GITLAB_HOST,
     PREVIEWABLE_MIME_TYPE_PREFIXES,
     FORCE_GARBAGE_COLLECTION,
+    WORKSPACE_DIFF_MAX_ENTRIES,
+    WORKSPACE_DIFF_MAX_FILE_SIZE,
+    WORKSPACE_DIFF_MAX_OUTPUT_SIZE,
     WORKSPACE_DISPLAY_FILE_LIMIT,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
     WORKSPACE_DOWNLOAD_MAX_FILES,
@@ -91,6 +95,12 @@ WORKSPACE_FILE_LISTING_FILTER_HINT = (
 
 HTCONDOR_FILE_TRANSFER_DIRECTORY_PATTERN = "reana_job.*.filetransfer"
 """Name pattern used for per-job HTCondor file-transfer directories."""
+
+WORKSPACE_DIFF_READ_SIZE = 1024 * 1024
+"""Bytes read from each file at a time when comparing workspaces."""
+
+WORKSPACE_DIFF_MAX_DEPTH = 100
+"""Directory nesting depth below which workspace comparisons do not descend."""
 
 
 def is_htcondor_file_transfer_path(path: Union[str, os.PathLike]) -> bool:
@@ -840,6 +850,69 @@ def get_previewable_mime_type(path: str) -> Optional[str]:
     return None
 
 
+WORKSPACE_DIFF_CONTEXT_LINES_ERROR = (
+    "The number of context lines must be a non-negative integer."
+)
+"""Message for a workspace comparison with an invalid number of context lines."""
+
+WORKSPACE_DIFF_CHANGED_ENTRY_ERRORS = {
+    errno.EINVAL,
+    errno.ELOOP,
+    errno.ENOENT,
+    errno.ENOTDIR,
+}
+"""Errors of entries that changed or disappeared during a workspace comparison."""
+
+WORKSPACE_DIFF_NAME_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+"""Escapes of common control characters in names shown by workspace comparisons."""
+
+
+def get_workspace_diff_context_lines(context_lines) -> Optional[int]:
+    """Return the number of context lines, or None if it is not valid."""
+    try:
+        context_lines = int(context_lines)
+    except (TypeError, ValueError):
+        return None
+    return context_lines if context_lines >= 0 else None
+
+
+def _get_workspace_diff_display_name(name: str) -> str:
+    """Return a name with backslashes, line breaks and control characters escaped.
+
+    Backslashes are escaped too, so that distinct names stay distinct.
+    """
+    characters = []
+    for character in name:
+        if character == "\\":
+            characters.append("\\\\")
+        elif unicodedata.category(character) not in ("Cc", "Zl", "Zp"):
+            characters.append(character)
+        elif character in WORKSPACE_DIFF_NAME_ESCAPES:
+            characters.append(WORKSPACE_DIFF_NAME_ESCAPES[character])
+        elif ord(character) < 0x100:
+            characters.append(f"\\x{ord(character):02x}")
+        else:
+            characters.append(f"\\u{ord(character):04x}")
+    return "".join(characters)
+
+
+def _list_workspace_directory(directory_fd: int, limit: int, top_level: bool):
+    """Return the names in an open directory, or None if there are more than ``limit``.
+
+    The listing stops as soon as it exceeds the limit, so that a large directory
+    is never read entirely.
+    """
+    names = set()
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if top_level and is_htcondor_file_transfer_path(entry.name):
+                continue
+            names.add(entry.name)
+            if len(names) > limit:
+                return None
+    return names
+
+
 def get_workspace_diff(workflow_a, workflow_b, brief=False, context_lines=5):
     """Return differences between two workspaces.
 
@@ -853,53 +926,325 @@ def get_workspace_diff(workflow_a, workflow_b, brief=False, context_lines=5):
                           the discovered differences.
     :type: Integer or string.
 
-    :rtype: Dictionary with file paths and their sizes
-            unique to each workspace.
+    :rtype: String in the format of ``diff -r``, with ``diff -q -r`` for the
+            brief comparison and ``diff --unified -r`` otherwise.
     """
-    workspace_a = workflow_a.workspace_path
-    workspace_b = workflow_b.workspace_path
-    if os.path.exists(workspace_a) and os.path.exists(workspace_b):
-        # Filter only the top-level entries. GNU diff exclusions match basenames
-        # at every depth, including user directories inside ordinary outputs.
-        # Symlink views preserve one diff invocation and its output format while
-        # preventing new staging directories from entering the comparison.
-        with TemporaryDirectory(prefix="reana-workspace-diff-") as temporary_directory:
-            comparison_paths = []
-            for index, workspace_path in enumerate((workspace_a, workspace_b)):
-                comparison_path = os.path.join(temporary_directory, str(index))
-                os.mkdir(comparison_path)
-                with os.scandir(workspace_path) as entries:
-                    for entry in entries:
-                        if not is_htcondor_file_transfer_path(entry.name):
-                            os.symlink(
-                                os.path.abspath(entry.path),
-                                os.path.join(comparison_path, entry.name),
-                            )
-                comparison_paths.append(comparison_path)
-            diff_command = [
-                "diff",
-                "-q" if brief else "--unified={}".format(context_lines),
-                "-r",
-                *comparison_paths,
+    if not brief:
+        context_lines = get_workspace_diff_context_lines(context_lines)
+        if context_lines is None:
+            raise ValueError(WORKSPACE_DIFF_CONTEXT_LINES_ERROR)
+    for workflow in (workflow_a, workflow_b):
+        if not os.path.exists(workflow.workspace_path):
+            raise ValueError(
+                "Workspace of {} does not exist.".format(get_workflow_name(workflow))
+            )
+    comparison = _WorkspaceComparison(
+        (get_workflow_name(workflow_a), get_workflow_name(workflow_b)),
+        brief,
+        context_lines,
+    )
+    directory_fds = []
+    try:
+        for workflow in (workflow_a, workflow_b):
+            directory_fds.append(
+                os.open(
+                    workflow.workspace_path,
+                    workspace.READ_SAFE_FLAGS | os.O_DIRECTORY,
+                )
+            )
+        comparison.compare_directories(directory_fds)
+    finally:
+        for directory_fd in directory_fds:
+            os.close(directory_fd)
+    return comparison.get_output()
+
+
+def _get_workspace_entry_type(entry_stat: os.stat_result) -> str:
+    """Return the type of a workspace entry, named as ``diff`` names it."""
+    mode = entry_stat.st_mode
+    if stat.S_ISREG(mode):
+        return "regular file" if entry_stat.st_size else "regular empty file"
+    for is_type, type_name in (
+        (stat.S_ISDIR, "directory"),
+        (stat.S_ISLNK, "symbolic link"),
+        (stat.S_ISFIFO, "fifo"),
+        (stat.S_ISSOCK, "socket"),
+        (stat.S_ISCHR, "character special file"),
+        (stat.S_ISBLK, "block special file"),
+    ):
+        if is_type(mode):
+            return type_name
+    return "weird file"
+
+
+def _read_up_to(file_fd: int, size: int) -> bytes:
+    """Read ``size`` bytes from an open file, or fewer only at its end."""
+    chunks = []
+    while size > 0:
+        chunk = os.read(file_fd, size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def _get_output_size(text: str) -> int:
+    """Return the size of comparison output in bytes."""
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _have_same_content(file_fds: List[int]) -> bool:
+    """Return whether two open regular files have the same content."""
+    for file_fd in file_fds:
+        os.lseek(file_fd, 0, os.SEEK_SET)
+    while True:
+        chunks = [
+            _read_up_to(file_fd, WORKSPACE_DIFF_READ_SIZE) for file_fd in file_fds
+        ]
+        if chunks[0] != chunks[1]:
+            return False
+        if not chunks[0]:
+            return True
+
+
+class _WorkspaceComparison:
+    """Compare two workspaces entry by entry, as ``diff -r`` does.
+
+    Every entry is opened relative to its parent directory, and symbolic links
+    are compared as links. Only regular files are read. ``diff`` shows the line
+    differences of two files that it receives already opened.
+    """
+
+    def __init__(self, labels, brief, context_lines):
+        """Prepare a comparison of two workspaces shown under ``labels``."""
+        self.labels = labels
+        self.brief = brief
+        self.context_lines = context_lines
+        self.output = []
+        self.output_size = 0
+        self.entry_count = 0
+        self.stop_message = None
+
+    def get_output(self) -> str:
+        """Return the output of the comparison."""
+        output = "".join(self.output)
+        if self.stop_message:
+            output += self.stop_message + "\n"
+        return output
+
+    def _stop_output(self) -> None:
+        """End the output, saying that it reached the output size limit."""
+        if not self.stop_message:
+            self.stop_message = (
+                "The workspace comparison output ends here, as it exceeds "
+                f"{WORKSPACE_DIFF_MAX_OUTPUT_SIZE} bytes."
+            )
+
+    def _write(self, text: str) -> None:
+        """Add text to the output, ending it at the output size limit."""
+        if self.stop_message:
+            return
+        remaining_size = WORKSPACE_DIFF_MAX_OUTPUT_SIZE - self.output_size
+        text_size = _get_output_size(text)
+        if text_size > remaining_size:
+            # Keep only the complete lines that fit.
+            kept_lines = []
+            text_size = 0
+            for line in text.split("\n")[:-1]:
+                line_size = _get_output_size(line) + 1
+                if text_size + line_size > remaining_size:
+                    break
+                kept_lines.append(line + "\n")
+                text_size += line_size
+            text = "".join(kept_lines)
+            self._stop_output()
+        self.output.append(text)
+        self.output_size += text_size
+
+    def _get_label(self, index: int, relative_path: str) -> str:
+        """Return how an entry of the first or the second workspace is shown."""
+        if not relative_path:
+            return _get_workspace_diff_display_name(self.labels[index])
+        return _get_workspace_diff_display_name(
+            os.path.join(self.labels[index], relative_path)
+        )
+
+    def _stop_listing(self) -> None:
+        """End the comparison, saying that it reached the entry limit."""
+        self.stop_message = (
+            "The workspace comparison stops here, as the workspaces have more than "
+            f"{WORKSPACE_DIFF_MAX_ENTRIES} entries."
+        )
+
+    def compare_directories(
+        self, directory_fds: List[int], relative_path: str = ""
+    ) -> None:
+        """Compare two open directories at the same path in both workspaces.
+
+        The entries of a directory count towards the entry limit as soon as the
+        directory is listed, including those still to be compared, so that the
+        listings kept by the directories being compared stay within the limit. A
+        directory that would exceed the limit is not compared at all, as the
+        entries of a partial listing could appear to exist on one side only.
+        """
+        remaining_entries = WORKSPACE_DIFF_MAX_ENTRIES - self.entry_count
+        names = []
+        for directory_fd in directory_fds:
+            directory_names = _list_workspace_directory(
+                directory_fd, remaining_entries, top_level=not relative_path
+            )
+            if directory_names is None:
+                self._stop_listing()
+                return
+            names.append(directory_names)
+        all_names = names[0] | names[1]
+        if len(all_names) > remaining_entries:
+            self._stop_listing()
+            return
+        self.entry_count += len(all_names)
+        for name in sorted(all_names):
+            if self.stop_message:
+                return
+            for index in (0, 1):
+                if name not in names[1 - index]:
+                    self._write(
+                        f"Only in {self._get_label(index, relative_path)}: "
+                        f"{_get_workspace_diff_display_name(name)}\n"
+                    )
+            if name in names[0] and name in names[1]:
+                entry_path = os.path.join(relative_path, name)
+                try:
+                    self._compare_entries(directory_fds, name, entry_path)
+                except OSError as error:
+                    if error.errno in WORKSPACE_DIFF_CHANGED_ENTRY_ERRORS:
+                        # The entry changed during the comparison.
+                        continue
+                    self._write(
+                        f"Cannot compare {self._get_label(0, entry_path)} and "
+                        f"{self._get_label(1, entry_path)}: "
+                        f"{error.strerror or error}\n"
+                    )
+
+    def _compare_entries(
+        self, directory_fds: List[int], name: str, relative_path: str
+    ) -> None:
+        """Compare the entries called ``name`` of two open directories."""
+        entry_stats = [
+            os.lstat(name, dir_fd=directory_fd) for directory_fd in directory_fds
+        ]
+        modes = [entry_stat.st_mode for entry_stat in entry_stats]
+        labels = [self._get_label(index, relative_path) for index in (0, 1)]
+        if all(stat.S_ISDIR(mode) for mode in modes):
+            if relative_path.count(os.sep) >= WORKSPACE_DIFF_MAX_DEPTH:
+                self._write(
+                    f"Directories {labels[0]} and {labels[1]} are not compared, as "
+                    f"they are nested more than {WORKSPACE_DIFF_MAX_DEPTH} levels deep\n"
+                )
+                return
+            subdirectory_fds = []
+            try:
+                for directory_fd in directory_fds:
+                    subdirectory_fds.append(
+                        os.open(
+                            name,
+                            workspace.READ_SAFE_FLAGS | os.O_DIRECTORY,
+                            dir_fd=directory_fd,
+                        )
+                    )
+                self.compare_directories(subdirectory_fds, relative_path)
+            finally:
+                for subdirectory_fd in subdirectory_fds:
+                    os.close(subdirectory_fd)
+        elif all(stat.S_ISREG(mode) for mode in modes):
+            self._compare_files(directory_fds, name, labels)
+        elif all(stat.S_ISLNK(mode) for mode in modes):
+            targets = [
+                os.readlink(name, dir_fd=directory_fd) for directory_fd in directory_fds
             ]
-            diff_result = subprocess.run(diff_command, stdout=subprocess.PIPE)
-        diff_result_string = diff_result.stdout.decode("utf-8")
-        for comparison_path, workflow in zip(
-            comparison_paths, (workflow_a, workflow_b)
-        ):
-            diff_result_string = diff_result_string.replace(
-                comparison_path, get_workflow_name(workflow)
+            if targets[0] != targets[1]:
+                self._write(f"Symbolic links {labels[0]} and {labels[1]} differ\n")
+        elif stat.S_IFMT(modes[0]) != stat.S_IFMT(modes[1]):
+            entry_types = [
+                _get_workspace_entry_type(entry_stat) for entry_stat in entry_stats
+            ]
+            self._write(
+                f"File {labels[0]} is a {entry_types[0]} "
+                f"while file {labels[1]} is a {entry_types[1]}\n"
             )
-        return diff_result_string
-    else:
-        if not os.path.exists(workspace_a):
-            raise ValueError(
-                "Workspace of {} does not exist.".format(get_workflow_name(workflow_a))
+
+    def _compare_files(
+        self, directory_fds: List[int], name: str, labels: List[str]
+    ) -> None:
+        """Compare the regular files called ``name`` of two open directories."""
+        file_fds = []
+        try:
+            for directory_fd in directory_fds:
+                file_fds.append(
+                    os.open(name, workspace.READ_SAFE_FLAGS, dir_fd=directory_fd)
+                )
+            file_stats = [os.fstat(file_fd) for file_fd in file_fds]
+            if not all(stat.S_ISREG(file_stat.st_mode) for file_stat in file_stats):
+                return
+            if file_stats[0].st_size == file_stats[1].st_size and _have_same_content(
+                file_fds
+            ):
+                return
+            if self.brief or any(
+                file_stat.st_size > WORKSPACE_DIFF_MAX_FILE_SIZE
+                for file_stat in file_stats
+            ):
+                self._write(f"Files {labels[0]} and {labels[1]} differ\n")
+                return
+            self._write_line_differences(file_fds, labels)
+        finally:
+            for file_fd in file_fds:
+                os.close(file_fd)
+
+    def _write_line_differences(self, file_fds: List[int], labels: List[str]) -> None:
+        """Write the line differences of two open regular files."""
+        for file_fd in file_fds:
+            os.lseek(file_fd, 0, os.SEEK_SET)
+        command = [
+            "diff",
+            f"--unified={self.context_lines}",
+            "--label",
+            labels[0],
+            "--label",
+            labels[1],
+            *(f"/dev/fd/{file_fd}" for file_fd in file_fds),
+        ]
+        output_size_limit = WORKSPACE_DIFF_MAX_OUTPUT_SIZE - self.output_size + 1
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=file_fds,
+                # Keep the messages of diff in English.
+                env={**os.environ, "LC_ALL": "C"},
             )
-        if not os.path.exists(workspace_b):
-            raise ValueError(
-                "Workspace of {} does not exist.".format(get_workflow_name(workflow_b))
+        except OSError as error:
+            raise RuntimeError(f"Cannot compare files with diff: {error}") from error
+        with process:
+            output = process.stdout.read(output_size_limit)
+            output_is_cut = len(output) == output_size_limit
+            if output_is_cut:
+                process.kill()
+        differences = output.decode("utf-8", errors="replace")
+        if output_is_cut:
+            differences = differences[: differences.rfind("\n") + 1]
+        if differences.startswith("Binary files "):
+            self._write(f"Binary files {labels[0]} and {labels[1]} differ\n")
+        elif differences:
+            self._write(
+                f"diff '--unified={self.context_lines}' -r {labels[0]} {labels[1]}\n"
+                + differences
             )
+        elif not output_is_cut and process.returncode != 0:
+            self._write(f"Files {labels[0]} and {labels[1]} differ\n")
+        if output_is_cut:
+            self._stop_output()
 
 
 def get_most_recent_job_info(workflow_id: UUID) -> Dict[str, str]:

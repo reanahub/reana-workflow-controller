@@ -2154,6 +2154,40 @@ def test_get_workspace_diff(
         assert "secret credential" not in response_data["workspace_listing"]
 
 
+@pytest.mark.parametrize(
+    "query_string, status_code",
+    [
+        ({"context_lines": "many"}, 400),
+        ({"context_lines": "-1"}, 400),
+        ({"brief": "true", "context_lines": "-1"}, 200),
+    ],
+)
+def test_get_workspace_diff_validates_context_lines(
+    app,
+    user0,
+    sample_yadage_workflow_in_db,
+    sample_serial_workflow_in_db,
+    tmp_shared_volume_path,
+    query_string,
+    status_code,
+):
+    """Refuse invalid context line numbers, which brief comparisons ignore."""
+    with app.test_client() as client:
+        res = client.get(
+            url_for(
+                "workflows.get_workflow_diff",
+                workflow_id_or_name_a=sample_serial_workflow_in_db.id_,
+                workflow_id_or_name_b=sample_yadage_workflow_in_db.id_,
+            ),
+            query_string={"user": user0.id_, **query_string},
+        )
+    assert res.status_code == status_code
+    if status_code == 400:
+        assert res.json == {
+            "message": "The number of context lines must be a non-negative integer."
+        }
+
+
 def test_create_interactive_session(
     app, user0, sample_serial_workflow_in_db, interactive_session_environments
 ):

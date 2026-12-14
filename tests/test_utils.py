@@ -40,6 +40,7 @@ from reana_db.utils import (
 )
 from reana_workflow_controller.errors import REANAWorkflowControllerError
 from reana_workflow_controller.config import compose_reana_url
+from reana_workflow_controller.rest import utils as utils_module
 from reana_workflow_controller.rest.utils import (
     create_workflow_workspace,
     delete_workflow,
@@ -658,67 +659,450 @@ def workspace_diff_workflows(tmp_path):
     return workflows
 
 
+def _get_workspace_roots(workflows):
+    """Return the workspace directories of the compared workflows."""
+    return [Path(workflow.workspace_path) for workflow in workflows]
+
+
 @pytest.mark.parametrize("brief", [False, True])
-def test_workspace_diff_filters_only_top_level_entries(workspace_diff_workflows, brief):
-    """Preserve nested user data and the native diff output format."""
-    for index, workflow in enumerate(workspace_diff_workflows):
-        root = Path(workflow.workspace_path)
+def test_workspace_diff_reports_differences(workspace_diff_workflows, brief):
+    """Report differences in the format of ``diff -r``."""
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "same.txt").write_text("same\n")
+        (root / "text.txt").write_text(f"line 1\nline {run_number}\nline 3\n")
+        (root / "binary.dat").write_bytes(b"\0" + bytes([run_number]))
         nested = root / "output" / "reana_job.123.filetransfer"
         nested.mkdir(parents=True)
-        (nested / "result.txt").write_text(f"result {index}\n")
-        (root / "result-link").symlink_to(
-            "output/reana_job.123.filetransfer/result.txt"
-        )
-        if index == 0:
-            (root / "only-left.txt").write_text("one-sided result\n")
-            (root / "different-type").write_text("regular file\n")
-        else:
-            (root / "different-type").mkdir()
-
-    command = [
-        "diff",
-        "-q" if brief else "--unified=2",
-        "-r",
-        *(workflow.workspace_path for workflow in workspace_diff_workflows),
-    ]
-    expected = subprocess.run(command, capture_output=True, text=True).stdout
-    for workflow in workspace_diff_workflows:
-        expected = expected.replace(
-            workflow.workspace_path, f"{workflow.name}.{workflow.run_number}"
-        )
-        root = Path(workflow.workspace_path)
+        (nested / "result.txt").write_text(f"result {run_number}\n")
+        (root / "same-link").symlink_to("same.txt")
+        (root / "link").symlink_to("same.txt" if run_number == 1 else "text.txt")
         staging = root / "reana_job.123.filetransfer"
         staging.mkdir()
-        (staging / "credential.cc").write_text(f"secret {workflow.run_number}\n")
-        (root / "reana_job.file.filetransfer").write_text("internal file\n")
+        (staging / "credential.cc").write_text(f"internal {run_number}\n")
+        (root / "reana_job.file.filetransfer").write_text(f"internal {run_number}\n")
+        if run_number == 1:
+            (root / "only-left.txt").write_text("one-sided result\n")
+            (root / "different-type").write_text("regular file\n")
+            (root / "empty-vs-directory").write_text("")
+            (root / "link-vs-file").symlink_to("same.txt")
+            os.mkfifo(root / "fifo-vs-file")
+        else:
+            (root / "only-right").mkdir()
+            (root / "only-right" / "inside.txt").write_text("not listed\n")
+            (root / "different-type").mkdir()
+            (root / "empty-vs-directory").mkdir()
+            (root / "link-vs-file").write_text("same\n")
+            (root / "fifo-vs-file").write_text("regular file\n")
 
     actual = get_workspace_diff(*workspace_diff_workflows, brief=brief, context_lines=2)
 
-    assert actual == expected
-    assert "output/reana_job.123.filetransfer/result.txt" in actual
-    assert "secret" not in actual
+    result = "workflow.{}/output/reana_job.123.filetransfer/result.txt"
+    expected = [
+        ("Files" if brief else "Binary files")
+        + " workflow.1/binary.dat and workflow.2/binary.dat differ",
+        "File workflow.1/different-type is a regular file"
+        " while file workflow.2/different-type is a directory",
+        "File workflow.1/empty-vs-directory is a regular empty file"
+        " while file workflow.2/empty-vs-directory is a directory",
+        "File workflow.1/fifo-vs-file is a fifo"
+        " while file workflow.2/fifo-vs-file is a regular file",
+        "Symbolic links workflow.1/link and workflow.2/link differ",
+        "File workflow.1/link-vs-file is a symbolic link"
+        " while file workflow.2/link-vs-file is a regular file",
+        "Only in workflow.1: only-left.txt",
+        "Only in workflow.2: only-right",
+    ]
+    if brief:
+        expected += [
+            f"Files {result.format(1)} and {result.format(2)} differ",
+            "Files workflow.1/text.txt and workflow.2/text.txt differ",
+        ]
+    else:
+        expected += [
+            f"diff '--unified=2' -r {result.format(1)} {result.format(2)}",
+            f"--- {result.format(1)}",
+            f"+++ {result.format(2)}",
+            "@@ -1 +1 @@",
+            "-result 1",
+            "+result 2",
+            "diff '--unified=2' -r workflow.1/text.txt workflow.2/text.txt",
+            "--- workflow.1/text.txt",
+            "+++ workflow.2/text.txt",
+            "@@ -1,3 +1,3 @@",
+            " line 1",
+            "-line 1",
+            "+line 2",
+            " line 3",
+        ]
+    assert actual == "\n".join(expected) + "\n"
 
 
-def test_workspace_diff_ignores_new_staging_directories(
-    workspace_diff_workflows, monkeypatch
+@pytest.mark.parametrize("brief", [False, True])
+def test_workspace_diff_does_not_follow_symbolic_links(
+    workspace_diff_workflows, tmp_path, brief
 ):
-    """Do not traverse staging directories created after selecting entries."""
-    original_run = subprocess.run
-    comparison_paths = []
+    """Compare symbolic links as links, without reading what they point to."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "outside.txt").write_text("outside content\n")
+    root_a, root_b = _get_workspace_roots(workspace_diff_workflows)
+    (root_a / "file").symlink_to(outside / "outside.txt")
+    (root_b / "file").write_text("other content\n")
+    (root_a / "directory").symlink_to(outside)
+    (root_b / "directory").mkdir()
+    (root_b / "directory" / "outside.txt").write_text("other content\n")
 
-    def run_after_job_submission(command, **kwargs):
-        comparison_paths.extend(command[3:5])
-        for workflow in workspace_diff_workflows:
-            staging = Path(workflow.workspace_path) / "reana_job.new.filetransfer"
-            staging.mkdir()
-            (staging / "credential.cc").write_text(f"secret {workflow.run_number}\n")
-        return original_run(command, **kwargs)
+    actual = get_workspace_diff(*workspace_diff_workflows, brief=brief, context_lines=2)
 
-    monkeypatch.setattr(subprocess, "run", run_after_job_submission)
+    assert actual == (
+        "File workflow.1/directory is a symbolic link"
+        " while file workflow.2/directory is a directory\n"
+        "File workflow.1/file is a symbolic link"
+        " while file workflow.2/file is a regular file\n"
+    )
+
+
+def test_workspace_diff_skips_files_replaced_by_links(
+    workspace_diff_workflows, tmp_path, monkeypatch
+):
+    """Skip a file that becomes a symbolic link during the comparison."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content\n")
+    root_a, root_b = _get_workspace_roots(workspace_diff_workflows)
+    (root_a / "changed").symlink_to(outside)
+    (root_b / "changed").write_text("other content\n")
+    original_lstat = os.lstat
+
+    def lstat_before_change(path, *, dir_fd=None):
+        entry_stat = original_lstat(path, dir_fd=dir_fd)
+        if path == "changed":
+            return os.stat_result((stat.S_IFREG | 0o644,) + tuple(entry_stat)[1:])
+        return entry_stat
+
+    monkeypatch.setattr(os, "lstat", lstat_before_change)
 
     assert get_workspace_diff(*workspace_diff_workflows) == ""
-    assert len(comparison_paths) == 2
-    assert all(not Path(path).exists() for path in comparison_paths)
+
+
+def test_workspace_diff_shows_text_that_is_not_utf8(workspace_diff_workflows):
+    """Show line differences of files that are not valid UTF-8."""
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "latin1.txt").write_bytes(b"caf\xe9 %d\n" % run_number)
+
+    actual = get_workspace_diff(*workspace_diff_workflows, context_lines=0)
+
+    assert actual.endswith("-caf� 1\n+caf� 2\n")
+
+
+def test_workspace_diff_limits_file_size(workspace_diff_workflows, monkeypatch):
+    """Only say whether files above the size limit differ."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_FILE_SIZE", 4
+    )
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "large.txt").write_text(f"large {run_number}\n")
+
+    assert (
+        get_workspace_diff(*workspace_diff_workflows)
+        == "Files workflow.1/large.txt and workflow.2/large.txt differ\n"
+    )
+
+
+def test_workspace_diff_limits_entries(workspace_diff_workflows, monkeypatch):
+    """Stop before a directory whose entries would exceed the entry limit."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_ENTRIES", 3
+    )
+    root_a, root_b = _get_workspace_roots(workspace_diff_workflows)
+    (root_a / "a.txt").write_text("only left\n")
+    for root in (root_a, root_b):
+        (root / "sub").mkdir()
+        (root / "sub" / "same.txt").write_text("same\n")
+    (root_a / "sub" / "x.txt").write_text("only left\n")
+
+    assert get_workspace_diff(*workspace_diff_workflows) == (
+        "Only in workflow.1: a.txt\n"
+        "The workspace comparison stops here, as the workspaces have more than"
+        " 3 entries.\n"
+    )
+
+
+def test_workspace_diff_lists_directories_within_entry_limit(
+    workspace_diff_workflows, monkeypatch
+):
+    """Stop listing a directory as soon as it exceeds the entry limit."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_ENTRIES", 2
+    )
+    for root in _get_workspace_roots(workspace_diff_workflows):
+        for index in range(40):
+            (root / f"file-{index}.txt").write_text("same\n")
+    original_scandir = os.scandir
+    listed_names = []
+
+    class CountingScandir:
+        def __init__(self, directory_fd):
+            self.entries = original_scandir(directory_fd)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.entries.close()
+
+        def __iter__(self):
+            for entry in self.entries:
+                listed_names.append(entry.name)
+                yield entry
+
+    monkeypatch.setattr(os, "scandir", CountingScandir)
+
+    assert get_workspace_diff(*workspace_diff_workflows) == (
+        "The workspace comparison stops here, as the workspaces have more than"
+        " 2 entries.\n"
+    )
+    assert len(listed_names) <= 3
+
+
+def test_workspace_diff_limits_directory_depth(workspace_diff_workflows, monkeypatch):
+    """Do not descend into directories nested deeper than the depth limit."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_DEPTH", 2
+    )
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        nested = root / "a" / "b" / "c"
+        nested.mkdir(parents=True)
+        (nested / "deep.txt").write_text(f"deep {run_number}\n")
+        (root / "a" / "b" / "shallow.txt").write_text(f"shallow {run_number}\n")
+
+    assert get_workspace_diff(*workspace_diff_workflows, brief=True) == (
+        "Directories workflow.1/a/b/c and workflow.2/a/b/c are not compared,"
+        " as they are nested more than 2 levels deep\n"
+        "Files workflow.1/a/b/shallow.txt and workflow.2/a/b/shallow.txt differ\n"
+    )
+
+
+@pytest.mark.parametrize("word", ["line", "\u00e9" * 10])
+@pytest.mark.parametrize("brief", [False, True])
+def test_workspace_diff_limits_output_size(
+    workspace_diff_workflows, monkeypatch, brief, word
+):
+    """End the output at the size limit in bytes, after a complete line."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_OUTPUT_SIZE", 400
+    )
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "long.txt").write_text(
+            "".join(f"{word} {line} of run {run_number}\n" for line in range(1000))
+        )
+    (_get_workspace_roots(workspace_diff_workflows)[0] / "z.txt").write_text("z\n")
+
+    actual = get_workspace_diff(*workspace_diff_workflows, brief=brief)
+
+    if brief:
+        assert actual == (
+            "Files workflow.1/long.txt and workflow.2/long.txt differ\n"
+            "Only in workflow.1: z.txt\n"
+        )
+    else:
+        content, _, stop_line = actual[:-1].rpartition("\n")
+        assert content.startswith(
+            "diff '--unified=5' -r workflow.1/long.txt workflow.2/long.txt\n"
+        )
+        assert len((content + "\n").encode()) <= 400
+        assert "\ufffd" not in content
+        assert stop_line == (
+            "The workspace comparison output ends here, as it exceeds 400 bytes."
+        )
+
+
+def test_workspace_diff_ends_output_within_cut_diff_output(
+    workspace_diff_workflows, monkeypatch
+):
+    """Write no other message when the output of diff is cut at the limit."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_OUTPUT_SIZE", 64
+    )
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "binary.dat").write_bytes(b"\0" + bytes([run_number]))
+
+    assert get_workspace_diff(*workspace_diff_workflows) == (
+        "The workspace comparison output ends here, as it exceeds 64 bytes.\n"
+    )
+
+
+def test_workspace_diff_reads_files_completely(workspace_diff_workflows, monkeypatch):
+    """Find identical files identical when reads return fewer bytes than asked."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_READ_SIZE", 8
+    )
+    for root in _get_workspace_roots(workspace_diff_workflows):
+        (root / "same.txt").write_text("identical content\n")
+    original_read = os.read
+    short_read_fds = []
+
+    def read_with_short_reads(fd, size):
+        if size <= 8:
+            if not short_read_fds:
+                short_read_fds.append(fd)
+            if fd == short_read_fds[0]:
+                size = min(size, 3)
+        return original_read(fd, size)
+
+    monkeypatch.setattr(os, "read", read_with_short_reads)
+
+    assert get_workspace_diff(*workspace_diff_workflows, brief=True) == ""
+
+
+def test_workspace_diff_writes_nothing_when_diff_finds_no_differences(
+    workspace_diff_workflows, monkeypatch
+):
+    """Write nothing for files that diff finds identical."""
+    for root in _get_workspace_roots(workspace_diff_workflows):
+        (root / "same.txt").write_text("same\n")
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils._have_same_content",
+        lambda file_fds: False,
+    )
+
+    assert get_workspace_diff(*workspace_diff_workflows) == ""
+
+
+def test_workspace_diff_runs_diff_in_c_locale(workspace_diff_workflows, monkeypatch):
+    """Run diff with English messages whatever the locale of the controller."""
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "text.txt").write_text(f"text {run_number}\n")
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    original_popen = subprocess.Popen
+    popen_kwargs = {}
+
+    def record_popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return original_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+
+    assert get_workspace_diff(*workspace_diff_workflows).startswith(
+        "diff '--unified=5' -r workflow.1/text.txt workflow.2/text.txt\n"
+    )
+    assert popen_kwargs["env"]["LC_ALL"] == "C"
+
+
+@pytest.mark.parametrize("context_lines", ["-1", "many", None])
+def test_workspace_diff_requires_valid_context_lines(
+    workspace_diff_workflows, context_lines
+):
+    """Refuse context line numbers that are not non-negative integers."""
+    with pytest.raises(ValueError, match="context lines"):
+        get_workspace_diff(*workspace_diff_workflows, context_lines=context_lines)
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "text.txt").write_text(f"text {run_number}\n")
+    assert (
+        get_workspace_diff(
+            *workspace_diff_workflows, brief=True, context_lines=context_lines
+        )
+        == "Files workflow.1/text.txt and workflow.2/text.txt differ\n"
+    )
+
+
+@pytest.mark.parametrize("brief", [False, True])
+def test_workspace_diff_reports_unreadable_entries(
+    workspace_diff_workflows, monkeypatch, brief
+):
+    """Report entries that cannot be read instead of treating them as equal."""
+    for root in _get_workspace_roots(workspace_diff_workflows):
+        (root / "file.txt").write_text("same size 1\n")
+        (root / "sub").mkdir()
+    (_get_workspace_roots(workspace_diff_workflows)[1] / "file.txt").write_text(
+        "same size 2\n"
+    )
+
+    def unreadable_file(file_fds):
+        raise OSError(errno.EIO, "Input/output error")
+
+    original_list = utils_module._list_workspace_directory
+
+    def unreadable_subdirectory(directory_fd, limit, top_level):
+        if not top_level:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return original_list(directory_fd, limit, top_level)
+
+    monkeypatch.setattr(utils_module, "_have_same_content", unreadable_file)
+    monkeypatch.setattr(
+        utils_module, "_list_workspace_directory", unreadable_subdirectory
+    )
+
+    assert get_workspace_diff(*workspace_diff_workflows, brief=brief) == (
+        "Cannot compare workflow.1/file.txt and workflow.2/file.txt:"
+        " Input/output error\n"
+        "Cannot compare workflow.1/sub and workflow.2/sub: Permission denied\n"
+    )
+
+
+def test_workspace_diff_escapes_line_breaks_in_names(workspace_diff_workflows):
+    """Keep every message on one line, whatever the file names contain."""
+    root_a, root_b = _get_workspace_roots(workspace_diff_workflows)
+    for run_number, root in enumerate((root_a, root_b), 1):
+        (root / "result.txt\n").write_text(f"result {run_number}\n")
+    (root_a / "a\n+fake\u2028line").write_text("only left\n")
+
+    actual = get_workspace_diff(*workspace_diff_workflows, context_lines=0)
+
+    assert actual == (
+        "Only in workflow.1: a\\n+fake\\u2028line\n"
+        "diff '--unified=0' -r workflow.1/result.txt\\n workflow.2/result.txt\\n\n"
+        "--- workflow.1/result.txt\\n\n"
+        "+++ workflow.2/result.txt\\n\n"
+        "@@ -1 +1 @@\n"
+        "-result 1\n"
+        "+result 2\n"
+    )
+    assert all(actual.splitlines())
+
+
+def test_workspace_diff_shows_distinct_names_distinctly(workspace_diff_workflows):
+    """Show a name with a line break and one with a backslash differently."""
+    root_a, _ = _get_workspace_roots(workspace_diff_workflows)
+    (root_a / "x\n").write_text("line break\n")
+    (root_a / "x\\n").write_text("backslash\n")
+
+    assert get_workspace_diff(*workspace_diff_workflows) == (
+        "Only in workflow.1: x\\n\n" "Only in workflow.1: x\\\\n\n"
+    )
+
+
+def test_workspace_diff_reports_missing_diff_command(
+    workspace_diff_workflows, monkeypatch
+):
+    """Report that ``diff`` cannot run instead of hiding the differences."""
+    for run_number, root in enumerate(
+        _get_workspace_roots(workspace_diff_workflows), 1
+    ):
+        (root / "text.txt").write_text(f"text {run_number}\n")
+
+    def missing_command(*args, **kwargs):
+        raise FileNotFoundError("diff")
+
+    monkeypatch.setattr(subprocess, "Popen", missing_command)
+
+    with pytest.raises(RuntimeError, match="Cannot compare files with diff"):
+        get_workspace_diff(*workspace_diff_workflows)
 
 
 def test_workspace_permissions(

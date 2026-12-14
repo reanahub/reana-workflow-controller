@@ -810,6 +810,30 @@ download in memory, so this bounds that memory. The default is 100000, as for
 workspace listings.
 """
 
+WORKSPACE_DIFF_MAX_ENTRIES = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_ENTRIES", 100000
+)
+"""Number of workspace entries after which a workspace comparison stops.
+
+The default is 100000, as for workspace listings.
+"""
+
+WORKSPACE_DIFF_MAX_FILE_SIZE = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_FILE_SIZE", 10 * 1024 * 1024
+)
+"""Size in bytes above which a workspace comparison shows no line differences.
+
+The comparison then only says whether two files differ. The default is 10 MiB.
+"""
+
+WORKSPACE_DIFF_MAX_OUTPUT_SIZE = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_OUTPUT_SIZE", 10 * 1024 * 1024
+)
+"""Size in bytes after which the output of a workspace comparison ends.
+
+The default is 10 MiB.
+"""
+
 REANA_RUNTIME_FS_GROUP_CHANGE_POLICY = _parse_runtime_fs_group_change_policy(
     os.getenv("REANA_RUNTIME_FS_GROUP_CHANGE_POLICY")
 )

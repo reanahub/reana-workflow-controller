@@ -54,11 +54,13 @@ from reana_workflow_controller.errors import (
     REANAWorkflowNameError,
 )
 from reana_workflow_controller.rest.utils import (
+    WORKSPACE_DIFF_CONTEXT_LINES_ERROR,
     create_workflow_workspace,
     get_specification_diff,
     get_workflow_name,
     get_workflow_progress,
     get_workspace_diff,
+    get_workspace_diff_context_lines,
     is_uuid_v4,
     use_paginate_args,
 )
@@ -935,6 +937,8 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b):  # noqa
         user_uuid = request.args["user"]
         brief = json.loads(request.args.get("brief", "false").lower())
         context_lines = request.args.get("context_lines", 5)
+        if not brief and get_workspace_diff_context_lines(context_lines) is None:
+            return jsonify({"message": WORKSPACE_DIFF_CONTEXT_LINES_ERROR}), 400
 
         workflow_a_exists = False
         workflow_a = _get_workflow_with_uuid_or_name(
