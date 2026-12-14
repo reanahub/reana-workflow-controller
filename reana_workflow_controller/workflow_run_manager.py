@@ -984,6 +984,13 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
         job_controller_container.env.extend(
             [
                 {"name": "REANA_USER_ID", "value": owner_id},
+                # The current workflow, whose jobs the job controller verifies.
+                {"name": "REANA_WORKFLOW_UUID", "value": str(self.workflow.id_)},
+                {
+                    "name": "REANA_WORKFLOW_WORKSPACE",
+                    # Kubernetes expands $(VAR) references and $$ in values.
+                    "value": self.workflow.workspace_path.replace("$", "$$"),
+                },
                 {"name": "CERN_USER", "value": user},
                 {"name": "USER", "value": user},  # Required by HTCondor
                 {

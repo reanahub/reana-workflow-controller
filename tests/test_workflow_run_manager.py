@@ -484,6 +484,27 @@ def _user_secrets_with(monkeypatch, secrets):
     return user_secrets
 
 
+def test_create_job_spec_passes_literal_workspace_to_job_controller(
+    sample_serial_workflow_in_db, monkeypatch
+):
+    """Kubernetes must not expand dollar signs in the workspace path."""
+    _user_secrets_with(monkeypatch, [])
+    workflow = sample_serial_workflow_in_db
+    workflow.workspace_path = "/var/reana/users/u/workflows/run-$(HOME)-$$"
+    kwrm = KubernetesWorkflowRunManager(workflow)
+    job = kwrm._create_job_spec("run-batch-test")
+
+    _, job_controller = job.spec.template.spec.containers
+    env_vars = {
+        env["name"]: env["value"] for env in job_controller.env if "value" in env
+    }
+
+    assert (
+        env_vars["REANA_WORKFLOW_WORKSPACE"]
+        == "/var/reana/users/u/workflows/run-$$(HOME)-$$$$"
+    )
+
+
 def test_create_job_spec_keeps_user_secrets_out_of_job_controller_env(
     sample_serial_workflow_in_db, monkeypatch
 ):
@@ -496,6 +517,8 @@ def test_create_job_spec_keeps_user_secrets_out_of_job_controller_env(
             Secret(name="LIBNSS_WRAPPER_PATH", type_="env", value="/x.so"),
             Secret(name="PYTHONPATH", type_="env", value="/var/reana"),
             Secret(name="REANA_USER_ID", type_="env", value="victim-uuid"),
+            Secret(name="REANA_WORKFLOW_UUID", type_="env", value="victim-run"),
+            Secret(name="REANA_WORKFLOW_WORKSPACE", type_="env", value="/var/reana"),
             Secret(name="REANA_JOB_HOSTPATH_MOUNTS", type_="env", value="[]"),
             Secret(name="K8S_USE_SECURITY_CONTEXT", type_="env", value="False"),
             Secret(
@@ -552,6 +575,8 @@ def test_create_job_spec_keeps_user_secrets_out_of_job_controller_env(
         assert name not in env_names
     for name in (
         "REANA_USER_ID",
+        "REANA_WORKFLOW_UUID",
+        "REANA_WORKFLOW_WORKSPACE",
         "REANA_JOB_HOSTPATH_MOUNTS",
         "K8S_USE_SECURITY_CONTEXT",
         "REANA_KUBERNETES_JOBS_MAX_USER_CPU_LIMIT",
@@ -561,6 +586,11 @@ def test_create_job_spec_keeps_user_secrets_out_of_job_controller_env(
     ):
         assert env_names.count(name) == 1
     assert env_vars["REANA_USER_ID"] == str(sample_serial_workflow_in_db.owner_id)
+    assert env_vars["REANA_WORKFLOW_UUID"] == str(sample_serial_workflow_in_db.id_)
+    assert (
+        env_vars["REANA_WORKFLOW_WORKSPACE"]
+        == sample_serial_workflow_in_db.workspace_path
+    )
     assert env_vars["K8S_USE_SECURITY_CONTEXT"] == "True"
     assert env_vars["REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM"] == "True"
     assert env_vars["REANA_KUBERNETES_JOBS_SCRATCH_VOLUME_SIZE_LIMIT"] == "2Gi"
