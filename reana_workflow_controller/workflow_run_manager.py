@@ -20,6 +20,7 @@ from kubernetes import client
 from kubernetes.client.models.v1_delete_options import V1DeleteOptions
 from kubernetes.client.rest import ApiException
 from reana_commons.config import (
+    MQ_CONNECTION_STRING,
     K8S_CERN_EOS_AVAILABLE,
     K8S_USE_SECURITY_CONTEXT,
     WORKFLOW_RUNTIME_GROUP_NAME,
@@ -986,6 +987,9 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                 {"name": "REANA_USER_ID", "value": owner_id},
                 # The current workflow, whose jobs the job controller verifies.
                 {"name": "REANA_WORKFLOW_UUID", "value": str(self.workflow.id_)},
+                # The job controller publishes the status of the workflow.
+                # Kubernetes expands $(VAR) references and $$ in values.
+                {"name": "RABBIT_MQ", "value": MQ_CONNECTION_STRING.replace("$", "$$")},
                 {
                     "name": "REANA_WORKFLOW_WORKSPACE",
                     # Kubernetes expands $(VAR) references and $$ in values.

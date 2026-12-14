@@ -19,6 +19,7 @@ import time
 import urllib.error
 
 import pytest
+from reana_commons.config import MQ_CONNECTION_STRING
 from kubernetes.client.rest import ApiException
 from mock import DEFAULT, Mock, patch
 
@@ -922,3 +923,62 @@ def test_job_controller_pre_stop_hook_reports_failed_shutdown(
             server.server_close()
         if bound_socket:
             bound_socket.close()
+
+
+@pytest.mark.parametrize(
+    "workflow_fixture", ["sample_serial_workflow_in_db", "sample_yadage_workflow_in_db"]
+)
+def test_create_job_spec_gives_broker_credentials_only_to_job_controller(
+    workflow_fixture, monkeypatch, request
+):
+    """Keep the message broker credentials out of the workflow engine container."""
+    _user_secrets_with(
+        monkeypatch,
+        [
+            Secret(name="RABBIT_MQ", type_="env", value="amqp://elsewhere//"),
+            Secret(
+                name="REANA_WORKFLOW_STATUS_THROUGH_JOB_CONTROLLER",
+                type_="env",
+                value="true",
+            ),
+        ],
+    )
+    workflow = request.getfixturevalue(workflow_fixture)
+    job = KubernetesWorkflowRunManager(workflow)._create_job_spec("run-batch-test")
+    workflow_engine, job_controller = job.spec.template.spec.containers
+
+    def env_vars(container, *names):
+        return [
+            (env["name"], env.get("value"))
+            for env in container.env
+            if env["name"] in names
+        ]
+
+    assert env_vars(
+        workflow_engine, "RABBIT_MQ", "REANA_WORKFLOW_STATUS_THROUGH_JOB_CONTROLLER"
+    ) == [("REANA_WORKFLOW_STATUS_THROUGH_JOB_CONTROLLER", "true")]
+    assert env_vars(
+        job_controller, "RABBIT_MQ", "REANA_WORKFLOW_STATUS_THROUGH_JOB_CONTROLLER"
+    ) == [("RABBIT_MQ", MQ_CONNECTION_STRING)]
+
+
+def test_create_job_spec_keeps_broker_credentials_literal(
+    sample_serial_workflow_in_db, monkeypatch
+):
+    """Escape the broker credentials for Kubernetes and keep them authoritative."""
+    _user_secrets_with(monkeypatch, [])
+    monkeypatch.setattr(
+        "reana_workflow_controller.workflow_run_manager.MQ_CONNECTION_STRING",
+        "amqp://user:pa$(HOME)$$ss@broker//",
+    )
+    monkeypatch.setattr(
+        "reana_workflow_controller.workflow_run_manager.JOB_CONTROLLER_ENV_VARS",
+        [{"name": "RABBIT_MQ", "value": "amqp://operator@elsewhere//"}],
+    )
+    job = KubernetesWorkflowRunManager(sample_serial_workflow_in_db)._create_job_spec(
+        "run-batch-test"
+    )
+    _, job_controller = job.spec.template.spec.containers
+    assert [
+        env["value"] for env in job_controller.env if env["name"] == "RABBIT_MQ"
+    ] == ["amqp://user:pa$$(HOME)$$$$ss@broker//"]

@@ -14,7 +14,6 @@ import json
 import re
 
 from reana_commons.config import (
-    MQ_CONNECTION_STRING,
     REANA_COMPONENT_PREFIX,
     SHARED_VOLUME_PATH,
     WORKFLOW_RUNTIME_GROUP_NAME,
@@ -279,7 +278,9 @@ _check_runtime_name("WORKFLOW_RUNTIME_GROUP_NAME", WORKFLOW_RUNTIME_GROUP_NAME)
 
 WORKFLOW_ENGINE_COMMON_ENV_VARS = [
     {"name": "SHARED_VOLUME_PATH", "value": SHARED_VOLUME_PATH},
-    {"name": "RABBIT_MQ", "value": MQ_CONNECTION_STRING},
+    # Workflow engines run user code, so they get no message broker
+    # credentials and publish their status through the job controller.
+    {"name": "REANA_WORKFLOW_STATUS_THROUGH_JOB_CONTROLLER", "value": "true"},
 ]
 """Common to all workflow engines environment variables."""
 

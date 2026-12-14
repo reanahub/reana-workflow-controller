@@ -173,3 +173,39 @@ def test_update_workflow_status_deletes_the_job_despite_dask_errors(
     ) as delete_workflow_job:
         _update_workflow_status(workflow, RunStatus.failed, "")
     delete_workflow_job.assert_called_once_with(workflow)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Job submission failed for a step without progress",
+        {"caching_info": {"job_id": "job", "workflow_workspace": "/etc"}},
+        {"progress": None},
+    ],
+)
+def test_workflow_failure_with_string_or_cache_message(
+    in_memory_queue_connection,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    message,
+):
+    """Apply status events whose message is a string or holds no usable progress."""
+    sample_serial_workflow_in_db.status = RunStatus.running
+    job_status_consumer = JobStatusConsumer(connection=in_memory_queue_connection)
+    workflow_status_publisher = WorkflowStatusPublisher(
+        connection=in_memory_queue_connection, queue=job_status_consumer.queue
+    )
+    workflow_status_publisher.publish_workflow_status(
+        str(sample_serial_workflow_in_db.id_),
+        RunStatus.failed.value,
+        message=message,
+    )
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch("reana_workflow_controller.consumer._delete_workflow_job"), patch(
+        "reana_workflow_controller.consumer._update_run_progress"
+    ) as update_run_progress:
+        consume_queue(job_status_consumer, limit=1)
+    assert sample_serial_workflow_in_db.status == RunStatus.failed
+    update_run_progress.assert_not_called()
