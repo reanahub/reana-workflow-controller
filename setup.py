@@ -13,7 +13,7 @@ from __future__ import absolute_import, print_function
 import os
 import re
 
-from setuptools import find_packages, setup
+from setuptools import find_namespace_packages, setup
 
 readme = open("README.md").read()
 history = open("CHANGELOG.md").read()
@@ -64,7 +64,9 @@ install_requires = [
     "webargs>=8.0",
 ]
 
-packages = find_packages()
+packages = find_namespace_packages(
+    include=["reana_workflow_controller", "reana_workflow_controller.*"]
+)
 
 
 # Get the version string. Cannot be done with import!
@@ -83,9 +85,7 @@ setup(
     author="REANA",
     author_email="info@reana.io",
     url="https://github.com/reanahub/reana-workflow-controller",
-    packages=[
-        "reana_workflow_controller",
-    ],
+    packages=packages,
     include_package_data=True,
     zip_safe=False,
     entry_points={
