@@ -79,7 +79,7 @@ def test_get_workflows(app, session, user0, cwl_workflow_with_name):
                 "created": response_data[0]["created"],
                 "progress": response_data[0]["progress"],
                 "services": response_data[0]["services"],
-                "size": {"raw": -1, "human_readable": ""},
+                "size": {"raw": None, "human_readable": None},
                 "launcher_url": None,
                 "owner_email": user0.email,
                 "shared_with": [],
@@ -136,6 +136,40 @@ def test_get_workflows_include_progress(app, user0, sample_yadage_workflow_in_db
         assert response_data["id"] == str(workflow.id_)
         # full progress is not included even though verbose is set to True
         assert "finished" not in response_data["progress"]
+
+
+@pytest.mark.parametrize(
+    "quota_usage, expected_size",
+    [
+        (
+            {"disk": {"usage": {"raw": 0, "human_readable": "0 Bytes"}}},
+            {"raw": 0, "human_readable": "0 Bytes"},
+        ),
+        (
+            {"disk": {"usage": {"raw": 1024, "human_readable": "1 KiB"}}},
+            {"raw": 1024, "human_readable": "1 KiB"},
+        ),
+        ({}, {"raw": None, "human_readable": None}),
+    ],
+)
+def test_get_workflows_include_workspace_size(
+    app, user0, sample_yadage_workflow_in_db, quota_usage, expected_size
+):
+    """Test listing workflows with recorded and unknown workspace sizes."""
+    with app.test_client() as client, mock.patch(
+        "reana_db.models.Workflow.get_quota_usage", return_value=quota_usage
+    ):
+        res = client.get(
+            url_for("workflows.get_workflows"),
+            query_string={
+                "user": user0.id_,
+                "type": "batch",
+                "include_workspace_size": "true",
+            },
+        )
+        assert res.status_code == 200
+        response_data = json.loads(res.get_data(as_text=True))["items"][0]
+        assert response_data["size"] == expected_size
 
 
 def test_get_workflows_include_retention_rules(

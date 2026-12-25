@@ -208,11 +208,17 @@ def get_workflows(args, paginate=None):  # noqa
                       type: string
                     size:
                       type: object
+                      description: >-
+                        Last recorded disk usage of the workspace. Both
+                        values are null when the usage is not known or was
+                        not requested.
                       properties:
                         raw:
-                          type: number
+                          type: integer
+                          x-nullable: true
                         human_readable:
                           type: string
+                          x-nullable: true
                     user:
                       type: string
                     created:
@@ -477,8 +483,8 @@ def get_workflows(args, paginate=None):  # noqa
                 elif type_ == "interactive":
                     continue
             empty_disk_usage = {
-                "human_readable": "",
-                "raw": -1,
+                "human_readable": None,
+                "raw": None,
             }
             if include_workspace_size:
                 workflow_response["size"] = (
