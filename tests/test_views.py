@@ -1422,6 +1422,39 @@ def test_upload_file(
             assert f.read() == file_binary_content
 
 
+def test_overwrite_file_disk_quota(
+    app, user0, sample_serial_workflow_in_db, monkeypatch
+):
+    """Charge both the workflow and its owner only for changes in file size."""
+    workflow = sample_serial_workflow_in_db
+    monkeypatch.setattr(
+        "reana_db.utils.WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY", ["disk"]
+    )
+
+    def upload(content):
+        res = client.post(
+            url_for("workspaces.upload_file", workflow_id_or_name=workflow.id_),
+            query_string={"user": user0.id_, "file_name": "data/input.csv"},
+            content_type="application/octet-stream",
+            data=content,
+        )
+        assert res.status_code == 200
+
+    def disk_usage(resource):
+        return resource.get_quota_usage()["disk"]["usage"]["raw"]
+
+    with app.test_client() as client:
+        original = b"1234"
+        upload(original)
+        workflow_usage = disk_usage(workflow)
+        user_usage = disk_usage(user0)
+        for content in (original, b"12", b"123456", b""):
+            upload(content)
+            delta = len(content) - len(original)
+            assert disk_usage(workflow) == workflow_usage + delta
+            assert disk_usage(user0) == user_usage + delta
+
+
 def test_upload_file_unknown_workflow(app, user0):
     """Test upload file to non existing workflow."""
     with app.test_client() as client:

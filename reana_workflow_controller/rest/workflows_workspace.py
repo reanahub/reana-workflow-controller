@@ -144,14 +144,22 @@ def upload_file(workflow_id_or_name):
             relative_path = relative_path.relative_to("/")
 
         workspace.makedirs(workflow.workspace_path, relative_path.parent)
+        # Opening in write mode truncates any existing file.
+        try:
+            previous_size = workspace.lstat(
+                workflow.workspace_path, relative_path
+            ).st_size
+        except FileNotFoundError:
+            previous_size = 0
+
         with workspace.open_file(
             workflow.workspace_path, relative_path, mode="wb"
         ) as dst:
             FileStorage(request.stream).save(dst, buffer_size=32768)
+            size_delta = dst.tell() - previous_size
 
-        # update user and workflow resource disk quota
-        store_workflow_disk_quota(workflow, bytes_to_sum=request.content_length)
-        update_users_disk_quota(workflow.owner, bytes_to_sum=request.content_length)
+        store_workflow_disk_quota(workflow, bytes_to_sum=size_delta)
+        update_users_disk_quota(workflow.owner, bytes_to_sum=size_delta)
         return (
             jsonify(
                 {"message": "{} has been successfully uploaded.".format(full_file_name)}
