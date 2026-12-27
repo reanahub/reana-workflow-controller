@@ -8,8 +8,6 @@
 
 """REANA Workflow Controller status REST API."""
 
-import json
-
 from flask import Blueprint, jsonify, request
 import marshmallow
 from webargs import fields
@@ -27,6 +25,7 @@ from reana_workflow_controller.errors import (
     REANAWorkflowStatusError,
 )
 from reana_workflow_controller.rest.utils import (
+    build_service_logs,
     build_workflow_logs,
     delete_workflow,
     get_workflow_name,
@@ -92,35 +91,172 @@ def get_workflow_logs(workflow_id_or_name, paginate=None, **kwargs):  # noqa
       responses:
         200:
           description: >-
-            Request succeeded. Info about workflow, including the status is
-            returned.
+            Request succeeded. The logs of the workflow, its jobs and its
+            services are returned. Only the jobs are paginated.
           schema:
             type: object
+            required:
+              - workflow_id
+              - workflow_name
+              - user
+              - live_logs_enabled
+              - logs
+              - page
+              - size
+              - total
+              - has_next
+              - has_prev
             properties:
               workflow_id:
                 type: string
               workflow_name:
                 type: string
-              logs:
-                type: string
               user:
                 type: string
               live_logs_enabled:
                 type: boolean
+              page:
+                type: integer
+                description: Page of jobs returned, 1 when not paginated.
+              size:
+                type: integer
+                x-nullable: true
+                description: >-
+                  Number of jobs per page, or null when not paginated.
+              total:
+                type: integer
+                description: >-
+                  Number of jobs matching the request, before pagination.
+              has_next:
+                type: boolean
+              has_prev:
+                type: boolean
+              logs:
+                type: object
+                required:
+                  - workflow_logs
+                  - job_logs
+                  - service_logs
+                  - engine_specific
+                properties:
+                  workflow_logs:
+                    type: string
+                    x-nullable: true
+                    description: >-
+                      Logs of the workflow engine, or null when filtering by
+                      steps.
+                  job_logs:
+                    type: array
+                    description: >-
+                      Jobs ordered by creation time, with the job UUID
+                      breaking ties.
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - job_name
+                        - status
+                        - compute_backend
+                        - backend_job_id
+                        - docker_img
+                        - cmd
+                        - logs
+                        - started_at
+                        - finished_at
+                      properties:
+                        id:
+                          type: string
+                          description: Job UUID.
+                        job_name:
+                          type: string
+                          x-nullable: true
+                        status:
+                          type: string
+                        compute_backend:
+                          type: string
+                          x-nullable: true
+                        backend_job_id:
+                          type: string
+                          x-nullable: true
+                        docker_img:
+                          type: string
+                          x-nullable: true
+                        cmd:
+                          type: string
+                          x-nullable: true
+                        logs:
+                          type: string
+                          x-nullable: true
+                          description: >-
+                            Job logs, or null when no logs were recorded.
+                        started_at:
+                          type: string
+                          x-nullable: true
+                        finished_at:
+                          type: string
+                          x-nullable: true
+                  service_logs:
+                    type: object
+                    description: >-
+                      Logs of the services of the workflow, keyed by service
+                      name, scheduler logs first.
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - component
+                          - pod
+                          - pod_uid
+                          - content
+                        properties:
+                          component:
+                            type: string
+                            x-nullable: true
+                          pod:
+                            type: string
+                            x-nullable: true
+                          pod_uid:
+                            type: string
+                            x-nullable: true
+                          content:
+                            type: string
+                  engine_specific:
+                    type: object
+                    x-nullable: true
+                    description: >-
+                      Information specific to the workflow engine, or null.
           examples:
             application/json:
               {
                 "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
-                "workflow_name": "mytest-1",
-                "logs": "{'workflow_logs': string,
-                          'job_logs': {
-                             '256b25f4-4cfb-4684-b7a8-73872ef455a2': string,
-                             '256b25f4-4cfb-4684-b7a8-73872ef455a3': string,
-                           },
-                          'engine_specific': object,
-                         }",
+                "workflow_name": "mytest.1",
                 "user": "00000000-0000-0000-0000-000000000000",
-                "live_logs_enabled": false
+                "live_logs_enabled": false,
+                "page": 1,
+                "size": null,
+                "total": 1,
+                "has_next": false,
+                "has_prev": false,
+                "logs": {
+                  "workflow_logs": "Workflow engine output.",
+                  "job_logs": [
+                    {
+                      "id": "3c1d7e2a-5b8f-4a6e-9d0c-1f2e3a4b5c6d",
+                      "job_name": "gendata",
+                      "status": "finished",
+                      "compute_backend": "Kubernetes",
+                      "backend_job_id": "reana-run-job-3c1d7e2a",
+                      "docker_img": "docker.io/reanahub/reana-env-root6:6.18.04",
+                      "cmd": "mkdir -p results && root -b -q gendata.C",
+                      "logs": "Job output.",
+                      "started_at": "2026-12-01T13:11:12",
+                      "finished_at": "2026-12-01T13:12:40"
+                    }
+                  ],
+                  "service_logs": {},
+                  "engine_specific": null
+                }
               }
         400:
           description: >-
@@ -152,10 +288,12 @@ def get_workflow_logs(workflow_id_or_name, paginate=None, **kwargs):  # noqa
         if request.is_json:
             steps = request.json
 
+        job_logs, pagination = build_workflow_logs(workflow, steps, paginate=paginate)
         if steps:
-            workflow_logs = {
+            logs = {
                 "workflow_logs": None,
-                "job_logs": build_workflow_logs(workflow, steps, paginate=paginate),
+                "job_logs": job_logs,
+                "service_logs": {},
                 "engine_specific": None,
             }
         else:
@@ -165,24 +303,20 @@ def get_workflow_logs(workflow_id_or_name, paginate=None, **kwargs):  # noqa
 
             open_search_log_fetcher = build_opensearch_log_fetcher()
 
-            logs = (
+            workflow_logs = (
                 open_search_log_fetcher.fetch_workflow_logs(workflow.id_)
                 if open_search_log_fetcher
                 else None
             )
-
-            workflow_logs = {
-                "workflow_logs": logs or workflow.logs,
-                "job_logs": build_workflow_logs(workflow, paginate=paginate),
-                "service_logs": {
-                    s.name: sorted(
-                        [log.log for log in s.logs],
-                        key=lambda x: x["component"]
-                        != "scheduler",  # scheduler logs first
-                    )
-                    for s in workflow.services
-                },
-                "engine_specific": workflow.engine_specific,
+            engine_specific = workflow.engine_specific
+            logs = {
+                # Keep the stored engine logs when OpenSearch has nothing.
+                "workflow_logs": workflow_logs if workflow_logs else workflow.logs,
+                "job_logs": job_logs,
+                "service_logs": build_service_logs(workflow),
+                "engine_specific": (
+                    engine_specific if isinstance(engine_specific, dict) else None
+                ),
             }
 
         return (
@@ -190,9 +324,10 @@ def get_workflow_logs(workflow_id_or_name, paginate=None, **kwargs):  # noqa
                 {
                     "workflow_id": workflow.id_,
                     "workflow_name": get_workflow_name(workflow),
-                    "logs": json.dumps(workflow_logs),
                     "user": user_uuid,
                     "live_logs_enabled": REANA_OPENSEARCH_ENABLED,
+                    "logs": logs,
+                    **pagination,
                 }
             ),
             200,

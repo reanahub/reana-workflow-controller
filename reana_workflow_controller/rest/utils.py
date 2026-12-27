@@ -23,7 +23,6 @@ import time
 import unicodedata
 import zipfile
 import shutil
-from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -202,46 +201,104 @@ def is_uuid_v4(uuid_or_name: str) -> bool:
 
 
 def build_workflow_logs(workflow, steps=None, paginate=None):
-    """Return the logs for all jobs of a workflow."""
+    """Return the logs of the jobs of a workflow, and their pagination.
+
+    :param workflow: Workflow whose jobs to return.
+    :param steps: Optional list of step names to keep.
+    :param paginate: Optional pagination function from ``use_paginate_args``.
+    :return: Tuple of the list of jobs, ordered by creation time and UUID, and
+        a dictionary with ``page``, ``size``, ``total``, ``has_next`` and
+        ``has_prev``.
+    """
     from reana_workflow_controller.opensearch import build_opensearch_log_fetcher
 
     query = Session.query(Job).filter_by(workflow_uuid=workflow.id_)
     if steps:
         query = query.filter(Job.job_name.in_(steps))
-    query = query.order_by(Job.created)
-    jobs = paginate(query).get("items") if paginate else query
-    all_logs = OrderedDict()
+    query = query.order_by(Job.created, Job.id_)
+    if paginate:
+        page = paginate(query)
+        jobs = page["items"]
+        size = page.get("size")
+        pagination = {
+            "page": page["page"] if size else 1,
+            "size": size,
+            "total": page["total"],
+            "has_next": page["has_next"],
+            "has_prev": page["has_prev"],
+        }
+    else:
+        jobs = query.all()
+        pagination = {
+            "page": 1,
+            "size": None,
+            "total": len(jobs),
+            "has_next": False,
+            "has_prev": False,
+        }
+
+    open_search_log_fetcher = build_opensearch_log_fetcher()
+    job_logs = []
     for job in jobs:
-        started_at = (
-            job.started_at.strftime(WORKFLOW_TIME_FORMAT) if job.started_at else None
-        )
-        finished_at = (
-            job.finished_at.strftime(WORKFLOW_TIME_FORMAT) if job.finished_at else None
-        )
-
-        open_search_log_fetcher = build_opensearch_log_fetcher()
-
         logs = (
             open_search_log_fetcher.fetch_job_logs(job.backend_job_id)
             if open_search_log_fetcher
             else None
         )
+        job_logs.append(
+            {
+                "id": str(job.id_),
+                "job_name": job.job_name or None,
+                "status": job.status.name,
+                "compute_backend": job.compute_backend or None,
+                "backend_job_id": job.backend_job_id or None,
+                "docker_img": job.docker_img or None,
+                "cmd": job.prettified_cmd or None,
+                # Keep a recorded empty log when OpenSearch has nothing.
+                "logs": logs if logs else job.logs,
+                "started_at": (
+                    job.started_at.strftime(WORKFLOW_TIME_FORMAT)
+                    if job.started_at
+                    else None
+                ),
+                "finished_at": (
+                    job.finished_at.strftime(WORKFLOW_TIME_FORMAT)
+                    if job.finished_at
+                    else None
+                ),
+            }
+        )
 
-        item = {
-            "workflow_uuid": str(job.workflow_uuid) or "",
-            "job_name": job.job_name or "",
-            "compute_backend": job.compute_backend or "",
-            "backend_job_id": job.backend_job_id or "",
-            "docker_img": job.docker_img or "",
-            "cmd": job.prettified_cmd or "",
-            "status": job.status.name or "",
-            "logs": logs or job.logs or "",
-            "started_at": started_at,
-            "finished_at": finished_at,
-        }
-        all_logs[str(job.id_)] = item
+    return job_logs, pagination
 
-    return all_logs
+
+def build_service_logs(workflow):
+    """Return the logs of the services of a workflow, keyed by service name.
+
+    Scheduler logs come first, then the others in the order they were stored.
+    Logs stored by older versions lack ``pod`` and ``pod_uid``, which are then
+    ``None``.
+    """
+    service_logs = {}
+    for service in workflow.services:
+        entries = sorted(
+            service.logs,
+            key=lambda entry: (
+                (entry.log or {}).get("component") != "scheduler",
+                entry.event_time,
+                str(entry.id),
+            ),
+        )
+        service_logs[service.name or str(service.id_)] = [
+            {
+                "component": (entry.log or {}).get("component"),
+                "pod": (entry.log or {}).get("pod"),
+                "pod_uid": (entry.log or {}).get("pod_uid"),
+                "content": (entry.log or {}).get("content") or "",
+            }
+            for entry in entries
+        ]
+    return service_logs
 
 
 def remove_workflow_jobs_from_cache(workflow):

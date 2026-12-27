@@ -27,6 +27,9 @@ from reana_db.models import (
     Job,
     JobCache,
     RunStatus,
+    Service,
+    ServiceLog,
+    ServiceType,
     Workflow,
     WorkspaceRetentionRule,
     UserWorkflow,
@@ -1619,33 +1622,30 @@ def test_get_created_workflow_logs(
                 "workflow_name": workflow_name,
                 "user": str(user0.id_),
                 "live_logs_enabled": False,
-                "logs": json.dumps(
-                    {
-                        "workflow_logs": (
-                            opensearch_return_value if opensearch_return_value else ""
-                        ),
-                        "job_logs": {
-                            str(workflow_job.id_): {
-                                "workflow_uuid": str(workflow_job.workflow_uuid),
-                                "job_name": "",
-                                "compute_backend": "",
-                                "backend_job_id": "",
-                                "docker_img": "",
-                                "cmd": "",
-                                "status": workflow_job.status.name,
-                                "logs": (
-                                    opensearch_return_value
-                                    if opensearch_return_value
-                                    else workflow_job.logs
-                                ),
-                                "started_at": None,
-                                "finished_at": None,
-                            }
-                        },
-                        "service_logs": {},
-                        "engine_specific": None,
-                    }
-                ),
+                "page": 1,
+                "size": None,
+                "total": 1,
+                "has_next": False,
+                "has_prev": False,
+                "logs": {
+                    "workflow_logs": opensearch_return_value or "",
+                    "job_logs": [
+                        {
+                            "id": str(workflow_job.id_),
+                            "job_name": None,
+                            "status": workflow_job.status.name,
+                            "compute_backend": None,
+                            "backend_job_id": None,
+                            "docker_img": None,
+                            "cmd": None,
+                            "logs": opensearch_return_value or workflow_job.logs,
+                            "started_at": None,
+                            "finished_at": None,
+                        }
+                    ],
+                    "service_logs": {},
+                    "engine_specific": None,
+                },
             }
             assert response_data == expected_data
             assert mock_method.call_count == 2
@@ -1705,28 +1705,228 @@ def test_get_created_workflow_logs_by_steps(
             "workflow_name": workflow_name,
             "user": str(user0.id_),
             "live_logs_enabled": False,
-            "logs": json.dumps(
-                {
-                    "workflow_logs": None,
-                    "job_logs": {
-                        str(workflow_job.id_): {
-                            "workflow_uuid": str(workflow_job.workflow_uuid),
-                            "job_name": workflow_job.job_name,
-                            "compute_backend": "",
-                            "backend_job_id": "",
-                            "docker_img": "",
-                            "cmd": "",
-                            "status": workflow_job.status.name,
-                            "logs": "test job logs",
-                            "started_at": None,
-                            "finished_at": None,
-                        }
-                    },
-                    "engine_specific": None,
-                }
-            ),
+            "page": 1,
+            "size": None,
+            "total": 1,
+            "has_next": False,
+            "has_prev": False,
+            "logs": {
+                "workflow_logs": None,
+                "job_logs": [
+                    {
+                        "id": str(workflow_job.id_),
+                        "job_name": workflow_job.job_name,
+                        "status": workflow_job.status.name,
+                        "compute_backend": None,
+                        "backend_job_id": None,
+                        "docker_img": None,
+                        "cmd": None,
+                        "logs": "test job logs",
+                        "started_at": None,
+                        "finished_at": None,
+                    }
+                ],
+                "service_logs": {},
+                "engine_specific": None,
+            },
         }
         assert response_data == expected_data
+
+
+def _get_logs(app, workflow, query=None):
+    """Return the logs reply of a workflow."""
+    with app.test_client() as client:
+        res = client.get(
+            url_for("statuses.get_workflow_logs", workflow_id_or_name=workflow.id_),
+            query_string={"user": workflow.owner_id, **(query or {})},
+        )
+    assert res.status_code == 200
+    return res.json
+
+
+def _add_jobs(session, workflow, jobs):
+    """Add jobs with the given UUIDs, names and creation times."""
+    for id_, name, created in jobs:
+        session.add(
+            Job(
+                id_=uuid.UUID(id_),
+                workflow_uuid=workflow.id_,
+                job_name=name,
+                created=created,
+                logs=f"{name} output",
+            )
+        )
+    session.commit()
+
+
+JOBS = [
+    ("00000000-0000-4000-8000-000000000003", "fit", datetime.datetime(2026, 1, 2)),
+    ("00000000-0000-4000-8000-000000000002", "gen", datetime.datetime(2026, 1, 1)),
+    ("00000000-0000-4000-8000-000000000001", "gen", datetime.datetime(2026, 1, 1)),
+]
+
+
+def test_get_workflow_logs_orders_jobs(app, session, sample_serial_workflow_in_db):
+    """Jobs come in creation order, with the job UUID breaking ties."""
+    _add_jobs(session, sample_serial_workflow_in_db, JOBS)
+    reply = _get_logs(app, sample_serial_workflow_in_db)
+    assert [job["id"] for job in reply["logs"]["job_logs"]] == [
+        JOBS[2][0],
+        JOBS[1][0],
+        JOBS[0][0],
+    ]
+    assert "workflow_uuid" not in reply["logs"]["job_logs"][0]
+
+
+@pytest.mark.parametrize(
+    "query, ids, pagination",
+    [
+        (
+            {"page": 2, "size": 1},
+            [JOBS[1][0]],
+            {"page": 2, "size": 1, "total": 3, "has_next": True, "has_prev": True},
+        ),
+        (
+            {"page": 2, "size": 2},
+            [JOBS[0][0]],
+            {"page": 2, "size": 2, "total": 3, "has_next": False, "has_prev": True},
+        ),
+        (
+            {"page": 5, "size": 2},
+            [],
+            {"page": 5, "size": 2, "total": 3, "has_next": False, "has_prev": True},
+        ),
+        (
+            {"page": 3},
+            [JOBS[2][0], JOBS[1][0], JOBS[0][0]],
+            {"page": 1, "size": None, "total": 3, "has_next": False, "has_prev": False},
+        ),
+    ],
+)
+def test_get_workflow_logs_paginates_jobs(
+    app, session, sample_serial_workflow_in_db, query, ids, pagination
+):
+    """Only the jobs are paginated, and the reply says how."""
+    _add_jobs(session, sample_serial_workflow_in_db, JOBS)
+    reply = _get_logs(app, sample_serial_workflow_in_db, query)
+    assert [job["id"] for job in reply["logs"]["job_logs"]] == ids
+    assert {key: reply[key] for key in pagination} == pagination
+
+
+def test_get_workflow_logs_counts_jobs_of_steps(
+    app, session, sample_serial_workflow_in_db
+):
+    """The total counts the jobs of the requested steps."""
+    _add_jobs(session, sample_serial_workflow_in_db, JOBS)
+    with app.test_client() as client:
+        res = client.get(
+            url_for(
+                "statuses.get_workflow_logs",
+                workflow_id_or_name=sample_serial_workflow_in_db.id_,
+            ),
+            query_string={
+                "user": sample_serial_workflow_in_db.owner_id,
+                "page": 1,
+                "size": 1,
+            },
+            json=["gen"],
+        )
+    assert res.json["total"] == 2
+    assert res.json["has_next"] is True
+    assert [job["id"] for job in res.json["logs"]["job_logs"]] == [JOBS[2][0]]
+
+
+@pytest.mark.parametrize(
+    "stored, returned", [("", ""), (None, None), ("output", "output")]
+)
+def test_get_workflow_logs_keeps_empty_logs(
+    app, session, sample_serial_workflow_in_db, stored, returned
+):
+    """A recorded empty log stays empty, and a missing one is null."""
+    workflow = sample_serial_workflow_in_db
+    session.add(Job(workflow_uuid=workflow.id_, job_name="", logs=stored))
+    workflow.logs = stored
+    session.commit()
+    reply = _get_logs(app, workflow)
+    job = reply["logs"]["job_logs"][0]
+    assert job["logs"] == returned
+    assert job["job_name"] is None
+    assert reply["logs"]["workflow_logs"] == returned
+
+
+@pytest.mark.parametrize(
+    "stored, returned",
+    [("", None), ({}, {}), ({"dag": {"edges": []}}, {"dag": {"edges": []}})],
+)
+def test_get_workflow_logs_returns_engine_specific_objects(
+    app, session, sample_serial_workflow_in_db, stored, returned
+):
+    """Only an object is returned as engine-specific information."""
+    sample_serial_workflow_in_db.engine_specific = stored
+    session.commit()
+    reply = _get_logs(app, sample_serial_workflow_in_db)
+    assert reply["logs"]["engine_specific"] == returned
+
+
+def test_get_workflow_logs_returns_service_logs(
+    app, session, sample_serial_workflow_in_db
+):
+    """Scheduler logs come first, and older entries get null pod details."""
+    workflow = sample_serial_workflow_in_db
+    service = Service(name="dask-service-1", uri="uri", type_=ServiceType.dask)
+    workflow.services.append(service)
+    session.add(service)
+    session.commit()
+    first = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    second = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    session.add_all(
+        [
+            ServiceLog(
+                service_id=service.id_,
+                event_time=first,
+                log={"component": "worker", "content": "old worker"},
+            ),
+            ServiceLog(
+                service_id=service.id_,
+                event_time=second,
+                log={
+                    "component": "scheduler",
+                    "pod": "pod-s",
+                    "pod_uid": "uid-s",
+                    "content": "scheduler",
+                },
+            ),
+            ServiceLog(
+                service_id=service.id_,
+                event_time=second,
+                log={"component": None, "pod": "pod-w", "content": None},
+            ),
+        ]
+    )
+    session.commit()
+    try:
+        reply = _get_logs(app, workflow)
+    finally:
+        # Service logs have no cascade; remove them before the fixtures.
+        session.query(ServiceLog).delete()
+        session.commit()
+    assert reply["logs"]["service_logs"] == {
+        "dask-service-1": [
+            {
+                "component": "scheduler",
+                "pod": "pod-s",
+                "pod_uid": "uid-s",
+                "content": "scheduler",
+            },
+            {
+                "component": "worker",
+                "pod": None,
+                "pod_uid": None,
+                "content": "old worker",
+            },
+            {"component": None, "pod": "pod-w", "pod_uid": None, "content": ""},
+        ]
+    }
 
 
 def test_get_created_workflow_opensearch_disabled(
@@ -1767,8 +1967,17 @@ def test_get_created_workflow_opensearch_disabled(
                 "workflow_name": workflow_name,
                 "user": str(user0.id_),
                 "live_logs_enabled": False,
-                "logs": '{"workflow_logs": "", "job_logs": {}, "service_logs": {},'
-                ' "engine_specific": null}',
+                "page": 1,
+                "size": None,
+                "total": 0,
+                "has_next": False,
+                "has_prev": False,
+                "logs": {
+                    "workflow_logs": "",
+                    "job_logs": [],
+                    "service_logs": {},
+                    "engine_specific": None,
+                },
             }
             assert response_data == expected_data
             mock_method.assert_not_called()
