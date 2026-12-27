@@ -1298,6 +1298,116 @@ def test_workspace_diff_warns_about_special_files(workspace_diff_workflows):
     )
 
 
+@pytest.mark.parametrize("run_numbers", [(1, 1), (1, 2)], ids=["itself", "restart"])
+def test_workspace_diff_of_a_shared_workspace(
+    workspace_diff_workflows, monkeypatch, run_numbers
+):
+    """A workspace compared with itself has no differences, whatever it holds."""
+    root = _get_workspace_roots(workspace_diff_workflows)[0]
+    (root / "data").mkdir()
+    (root / "data" / "result.txt").write_text("result\n")
+    os.mkfifo(root / "pipe")
+    os.mkfifo(root / "data" / "pipe")
+    monkeypatch.setattr(
+        "reana_workflow_controller.rest.utils.WORKSPACE_DIFF_MAX_ENTRIES", 1
+    )
+    workflows = [
+        SimpleNamespace(
+            workspace_path=str(root), name="workflow", run_number=run_number
+        )
+        for run_number in run_numbers
+    ]
+
+    assert get_workspace_diff(*workflows) == WorkspaceDiff("", [])
+
+
+def test_workspace_diff_of_a_missing_workspace_with_itself(workspace_diff_workflows):
+    """A missing workspace compared with itself gives one warning."""
+    workflow = workspace_diff_workflows[0]
+    os.rmdir(workflow.workspace_path)
+
+    assert get_workspace_diff(workflow, workflow) == WorkspaceDiff(
+        None, ["Workspace of workflow.1 does not exist."]
+    )
+
+
+def test_workspace_diff_compares_hard_links_as_equal(workspace_diff_workflows):
+    """Special files that are the same file, as hard links, are equal."""
+    roots = _get_workspace_roots(workspace_diff_workflows)
+    os.mkfifo(roots[0] / "pipe")
+    os.link(roots[0] / "pipe", roots[1] / "pipe")
+
+    assert get_workspace_diff(*workspace_diff_workflows) == WorkspaceDiff("", [])
+
+
+def test_workspace_diff_of_a_shared_workspace_without_metadata(
+    workspace_diff_workflows, monkeypatch
+):
+    """A shared workspace root without metadata is compared entry by entry."""
+    root = _get_workspace_roots(workspace_diff_workflows)[0]
+    (root / "result.txt").write_text("result\n")
+    workflows = [
+        SimpleNamespace(workspace_path=str(root), name="workflow", run_number=1)
+    ] * 2
+
+    def failing_fstat(fd):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+
+    assert get_workspace_diff(*workflows) == WorkspaceDiff("", [])
+
+
+def test_workspace_diff_compares_directories_of_the_same_inode(
+    workspace_diff_workflows, monkeypatch
+):
+    """Directories are compared even when they look like the same directory."""
+    roots = _get_workspace_roots(workspace_diff_workflows)
+    for index, root in enumerate(roots, start=1):
+        (root / "data").mkdir()
+        (root / "data" / f"only-{index}.txt").write_text("result\n")
+    original_lstat = os.lstat
+    data_stat = original_lstat(roots[0] / "data")
+
+    def lstat_of_one_directory(path, *, dir_fd=None):
+        if path == "data":
+            return data_stat
+        return original_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", lstat_of_one_directory)
+
+    assert get_workspace_diff(*workspace_diff_workflows) == WorkspaceDiff(
+        "Only in workflow.1/data: only-1.txt\nOnly in workflow.2/data: only-2.txt\n",
+        [],
+    )
+
+
+def test_workspace_diff_ignores_zero_inode_numbers(
+    workspace_diff_workflows, monkeypatch
+):
+    """Files without inode numbers are never taken for the same file."""
+    for root in _get_workspace_roots(workspace_diff_workflows):
+        os.mkfifo(root / "pipe")
+    original_lstat = os.lstat
+
+    def lstat_without_inode_numbers(path, *, dir_fd=None):
+        entry_stat = original_lstat(path, dir_fd=dir_fd)
+        fields = list(entry_stat)
+        fields[stat.ST_INO] = 0
+        fields[stat.ST_DEV] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", lstat_without_inode_numbers)
+
+    assert get_workspace_diff(*workspace_diff_workflows) == WorkspaceDiff(
+        "",
+        [
+            "Files workflow.1/pipe and workflow.2/pipe are not compared, as they"
+            " are fifos."
+        ],
+    )
+
+
 @pytest.mark.parametrize(
     "script, reason",
     [

@@ -982,9 +982,17 @@ def get_workspace_diff(
                     )
                 )
             except OSError as error:
-                warnings.append(comparison.get_workspace_access_warning(index, error))
+                warning = comparison.get_workspace_access_warning(index, error)
+                if warning not in warnings:
+                    warnings.append(warning)
         if warnings:
             return WorkspaceDiff(None, warnings)
+        if workflow_a.workspace_path == workflow_b.workspace_path and (
+            _are_same_open_files(directory_fds)
+        ):
+            # A workflow compared with itself, or restarted runs sharing their
+            # workspace, cannot differ.
+            return WorkspaceDiff("", [])
         try:
             comparison.compare_directories(directory_fds)
         except _WorkspaceAccessError as error:
@@ -996,6 +1004,26 @@ def get_workspace_diff(
         for directory_fd in directory_fds:
             os.close(directory_fd)
     return WorkspaceDiff(comparison.get_output(), comparison.get_warnings())
+
+
+def _is_same_file(stat_a: os.stat_result, stat_b: os.stat_result) -> bool:
+    """Return whether two stat results are of the same file.
+
+    Some file systems give no inode numbers, reporting zero for all files.
+    """
+    return stat_a.st_ino != 0 and os.path.samestat(stat_a, stat_b)
+
+
+def _are_same_open_files(file_fds: List[int]) -> bool:
+    """Return whether two open files are the same file.
+
+    Files whose metadata cannot be read are taken for different files, so that
+    the comparison reports why they cannot be compared.
+    """
+    try:
+        return _is_same_file(*(os.fstat(file_fd) for file_fd in file_fds))
+    except OSError:
+        return False
 
 
 def _get_workspace_entry_type(entry_stat: os.stat_result) -> str:
@@ -1227,6 +1255,11 @@ class _WorkspaceComparison:
         entry_stats = [
             os.lstat(name, dir_fd=directory_fd) for directory_fd in directory_fds
         ]
+        if not stat.S_ISDIR(entry_stats[0].st_mode) and _is_same_file(*entry_stats):
+            # Both entries are the same file, such as hard links, so they cannot
+            # differ. A directory visible in two places can still show different
+            # mounts below it, so directories are always compared.
+            return
         modes = [entry_stat.st_mode for entry_stat in entry_stats]
         if all(stat.S_ISDIR(mode) for mode in modes):
             if relative_path.count(os.sep) >= WORKSPACE_DIFF_MAX_DEPTH:
