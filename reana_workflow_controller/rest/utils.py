@@ -1250,8 +1250,10 @@ class _WorkspaceComparison:
 def get_most_recent_job_info(workflow_id: UUID) -> Dict[str, str]:
     """Return most recent Job cmd and name from a certain workflow."""
     current_job_commands = {}
+    # Select only the two needed columns, so that status requests do not read
+    # the logs of the job.
     most_recent_job = (
-        Session.query(Job)
+        Session.query(Job.prettified_cmd, Job.job_name)
         .filter_by(workflow_uuid=workflow_id)
         .order_by(Job.created.desc())
         .first()

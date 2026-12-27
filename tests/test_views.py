@@ -40,6 +40,7 @@ from reana_workflow_controller.rest.utils import (
 )
 from reana_workflow_controller.rest.workflows_status import START, STOP
 from reana_workflow_controller.workflow_run_manager import WorkflowRunManager
+from sqlalchemy import event
 from werkzeug.utils import secure_filename
 
 status_dict = {
@@ -1094,6 +1095,67 @@ def test_get_workflow_status_with_name(app, session, user0, cwl_workflow_with_na
         )
         json_response = json.loads(res.data.decode())
         assert json_response.get("status") == workflow.status.name
+
+
+def test_get_workflow_status_does_not_fetch_job_logs(
+    app, user0, sample_serial_workflow_in_db
+):
+    """The status reply has no job logs, and fetching it reads none."""
+    workflow = sample_serial_workflow_in_db
+    with app.test_client() as client, mock.patch(
+        "reana_workflow_controller.rest.workflows_status.build_workflow_logs"
+    ) as build_logs, mock.patch(
+        "reana_workflow_controller.opensearch.build_opensearch_log_fetcher"
+    ) as build_fetcher:
+        res = client.get(
+            url_for("statuses.get_workflow_status", workflow_id_or_name=workflow.id_),
+            query_string={"user": user0.id_},
+        )
+    assert res.status_code == 200
+    assert "logs" not in res.json
+    assert res.json["id"] == str(workflow.id_)
+    assert res.json["status"] == workflow.status.name
+    build_logs.assert_not_called()
+    build_fetcher.assert_not_called()
+
+
+def test_get_workflow_status_does_not_read_job_log_column(
+    app, session, user0, sample_serial_workflow_in_db
+):
+    """No SQL statement of a status request reads the logs of jobs."""
+    workflow = sample_serial_workflow_in_db
+    session.add(
+        Job(
+            workflow_uuid=workflow.id_,
+            job_name="gendata",
+            prettified_cmd="python gendata.py",
+            logs="job output",
+        )
+    )
+    session.commit()
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = session.get_bind()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with app.test_client() as client:
+            res = client.get(
+                url_for(
+                    "statuses.get_workflow_status", workflow_id_or_name=workflow.id_
+                ),
+                query_string={"user": user0.id_},
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert res.status_code == 200
+    assert res.json["progress"]["current_step_name"] == "gendata"
+    assert res.json["progress"]["current_command"] == "python gendata.py"
+    job_selects = [s for s in statements if "FROM __reana.job" in s]
+    assert job_selects
+    assert not any("job.logs" in s for s in job_selects)
 
 
 def test_get_workflow_status_unauthorized(

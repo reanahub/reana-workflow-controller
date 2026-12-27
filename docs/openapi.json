@@ -1351,9 +1351,6 @@
                 "id": {
                   "type": "string"
                 },
-                "logs": {
-                  "type": "string"
-                },
                 "name": {
                   "type": "string"
                 },

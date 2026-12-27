@@ -257,8 +257,6 @@ def get_workflow_status(workflow_id_or_name):  # noqa
                 type: string
               user:
                 type: string
-              logs:
-                type: string
               progress:
                 type: object
           examples:
@@ -310,7 +308,6 @@ def get_workflow_status(workflow_id_or_name):  # noqa
     try:
         user_uuid = request.args["user"]
         workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, user_uuid, True)
-        workflow_logs = build_workflow_logs(workflow)
 
         return (
             jsonify(
@@ -321,7 +318,6 @@ def get_workflow_status(workflow_id_or_name):  # noqa
                     "status": workflow.status.name,
                     "progress": get_workflow_progress(workflow, include_progress=True),
                     "user": user_uuid,
-                    "logs": json.dumps(workflow_logs),
                 }
             ),
             200,
