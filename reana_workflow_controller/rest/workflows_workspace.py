@@ -25,10 +25,12 @@ from werkzeug.exceptions import BadRequest, NotFound
 from reana_commons import workspace
 from reana_commons.errors import REANAWorkspaceError
 from reana_db.database import Session
-from reana_db.models import User
+from reana_db.models import ResourceType, User, Workflow, WorkflowResource
 from reana_db.utils import (
     _get_workflow_with_uuid_or_name,
-    store_workflow_disk_quota,
+    get_default_quota_resource,
+    get_disk_usage_or_zero,
+    should_skip_quota_update,
     update_users_disk_quota,
 )
 
@@ -46,6 +48,48 @@ from reana_workflow_controller.rest.utils import (
 from reana_workflow_controller.rest.utils import mv_files
 
 blueprint = Blueprint("workspaces", __name__)
+
+
+def _upload_path_size(workspace_path, path):
+    """Return allocated bytes along the path and whether the file exists."""
+    # Include any directory blocks allocated by makedirs and the new entry.
+    blocks = os.stat(workspace_path).st_blocks
+    current = pathlib.Path()
+    for part in path.parts:
+        current /= part
+        try:
+            blocks += workspace.lstat(workspace_path, current).st_blocks
+        except FileNotFoundError:
+            return blocks * 512, False
+    return blocks * 512, True
+
+
+def _update_workspace_disk_quota(workflow, added_bytes=None):
+    """Keep all runs sharing the workspace in sync before updating its owner."""
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    runs = (
+        Session.query(Workflow.id_, WorkflowResource)
+        .outerjoin(
+            WorkflowResource,
+            (WorkflowResource.workflow_id == Workflow.id_)
+            & (WorkflowResource.resource_id == disk.id_),
+        )
+        .filter(Workflow.workspace_path == workflow.workspace_path)
+        .all()
+    )
+    previous = {row.quota_used if row else None for _, row in runs}
+    if added_bytes is None or len(previous) != 1 or None in previous:
+        size = get_disk_usage_or_zero(workflow.workspace_path)
+    else:
+        size = previous.pop() + added_bytes
+
+    for run_id, row in runs:
+        if row is None:
+            row = WorkflowResource(workflow_id=run_id, resource_id=disk.id_)
+            Session.add(row)
+        row.quota_used = size
+    Session.flush()
+    update_users_disk_quota(workflow.owner)
 
 
 @blueprint.route("/workflows/<workflow_id_or_name>/workspace", methods=["POST"])
@@ -143,23 +187,26 @@ def upload_file(workflow_id_or_name):
         if relative_path.is_absolute():
             relative_path = relative_path.relative_to("/")
 
-        workspace.makedirs(workflow.workspace_path, relative_path.parent)
-        # Opening in write mode truncates any existing file.
-        try:
-            previous_size = workspace.lstat(
-                workflow.workspace_path, relative_path
-            ).st_size
-        except FileNotFoundError:
-            previous_size = 0
+        track_disk = not should_skip_quota_update(ResourceType.disk)
+        before = None
+        if track_disk and request.content_length is not None:
+            size, exists = _upload_path_size(workflow.workspace_path, relative_path)
+            if not exists:
+                before = size
 
+        workspace.makedirs(workflow.workspace_path, relative_path.parent)
         with workspace.open_file(
             workflow.workspace_path, relative_path, mode="wb"
         ) as dst:
             FileStorage(request.stream).save(dst, buffer_size=32768)
-            size_delta = dst.tell() - previous_size
 
-        store_workflow_disk_quota(workflow, bytes_to_sum=size_delta)
-        update_users_disk_quota(workflow.owner, bytes_to_sum=size_delta)
+        if track_disk:
+            # Job outputs may not have been charged yet. Rescan after overwrites.
+            added_bytes = None
+            if before is not None:
+                after, _ = _upload_path_size(workflow.workspace_path, relative_path)
+                added_bytes = after - before
+            _update_workspace_disk_quota(workflow, added_bytes)
         return (
             jsonify(
                 {"message": "{} has been successfully uploaded.".format(full_file_name)}
@@ -352,12 +399,8 @@ def delete_file(workflow_id_or_name, file_name):  # noqa
 
         workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, user_uuid)
         deleted = remove_files_recursive_wildcard(workflow.workspace_path, file_name)
-        # update user and workflow resource disk quota
-        freed_up_bytes = sum(
-            size.get("size", 0) for size in deleted["deleted"].values()
-        )
-        store_workflow_disk_quota(workflow, bytes_to_sum=-freed_up_bytes)
-        update_users_disk_quota(user, bytes_to_sum=-freed_up_bytes)
+        if deleted["deleted"] and not should_skip_quota_update(ResourceType.disk):
+            _update_workspace_disk_quota(workflow)
         return jsonify(deleted), 200
 
     except ValueError:

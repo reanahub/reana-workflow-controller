@@ -1425,34 +1425,67 @@ def test_upload_file(
 def test_overwrite_file_disk_quota(
     app, user0, sample_serial_workflow_in_db, monkeypatch
 ):
-    """Charge both the workflow and its owner only for changes in file size."""
+    """Match allocated workspace bytes after upload, overwrite and deletion."""
     workflow = sample_serial_workflow_in_db
     monkeypatch.setattr(
         "reana_db.utils.WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY", ["disk"]
     )
 
-    def upload(content):
+    def check_usage():
+        size = workflow.get_workspace_disk_usage(summarize=True)[0]["size"]["raw"]
+        for resource in (workflow, user0):
+            assert resource.get_quota_usage()["disk"]["usage"]["raw"] == size
+
+    def upload(name, content):
         res = client.post(
             url_for("workspaces.upload_file", workflow_id_or_name=workflow.id_),
-            query_string={"user": user0.id_, "file_name": "data/input.csv"},
+            query_string={"user": user0.id_, "file_name": name},
             content_type="application/octet-stream",
             data=content,
         )
         assert res.status_code == 200
-
-    def disk_usage(resource):
-        return resource.get_quota_usage()["disk"]["usage"]["raw"]
+        check_usage()
 
     with app.test_client() as client:
-        original = b"1234"
-        upload(original)
-        workflow_usage = disk_usage(workflow)
-        user_usage = disk_usage(user0)
-        for content in (original, b"12", b"123456", b""):
-            upload(content)
-            delta = len(content) - len(original)
-            assert disk_usage(workflow) == workflow_usage + delta
-            assert disk_usage(user0) == user_usage + delta
+        upload("data/input.csv", b"1234")
+        upload("data/run/notes.txt", b"notes")
+        for content in (b"1234", b"12", b"x" * 65539, b""):
+            upload("data/input.csv", content)
+        res = client.delete(
+            url_for(
+                "workspaces.delete_file",
+                workflow_id_or_name=workflow.id_,
+                file_name="data/run/notes.txt",
+            ),
+            query_string={"user": user0.id_},
+        )
+        assert res.status_code == 200
+        check_usage()
+
+
+def test_overwrite_job_output_before_periodic_quota_update(
+    app, user0, sample_serial_workflow_in_db, monkeypatch
+):
+    """An output written between quota scans has not been charged yet."""
+    workflow = sample_serial_workflow_in_db
+    monkeypatch.setattr("reana_db.utils.WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY", [])
+    monkeypatch.setattr("reana_db.utils.PERIODIC_RESOURCE_QUOTA_UPDATE_POLICY", True)
+    with app.test_client() as client:
+        for name in ("input.bin", "result.bin"):
+            if name == "result.bin":
+                with open(os.path.join(workflow.workspace_path, name), "wb") as output:
+                    output.write(b"x" * 8192)
+            res = client.post(
+                url_for("workspaces.upload_file", workflow_id_or_name=workflow.id_),
+                query_string={"user": user0.id_, "file_name": name},
+                content_type="application/octet-stream",
+                data=b"y" * 4096,
+            )
+            assert res.status_code == 200
+
+    size = workflow.get_workspace_disk_usage(summarize=True)[0]["size"]["raw"]
+    for resource in (workflow, user0):
+        assert resource.get_quota_usage()["disk"]["usage"]["raw"] == size
 
 
 def test_upload_file_unknown_workflow(app, user0):
