@@ -244,3 +244,30 @@ def test_get_positive_int_env_variable(monkeypatch, caplog, env_value, expected,
         value = config._get_positive_int_env_variable("REANA_TEST_POSITIVE_INT", 1024)
     assert value == expected
     assert ("REANA_TEST_POSITIVE_INT" in caplog.text) == warns
+
+
+@pytest.mark.parametrize(
+    "env_value,expected,warns",
+    [("200", 200, False), ("201", 100, True)],
+)
+def test_get_positive_int_env_variable_with_maximum(
+    monkeypatch, caplog, env_value, expected, warns
+):
+    """Fall back to the default for values above the maximum."""
+    monkeypatch.setenv("REANA_TEST_POSITIVE_INT", env_value)
+    with caplog.at_level("WARNING"):
+        value = config._get_positive_int_env_variable(
+            "REANA_TEST_POSITIVE_INT", 100, maximum=200
+        )
+    assert value == expected
+    assert ("at most 200" in caplog.text) == warns
+
+
+def test_workspace_diff_max_depth_stays_within_recursion_limit(monkeypatch):
+    """Refuse comparison depths that could exhaust the recursion limit."""
+    monkeypatch.setenv("REANA_WORKSPACE_DIFF_MAX_DEPTH", "1000")
+    try:
+        assert _reload_config().WORKSPACE_DIFF_MAX_DEPTH == 100
+    finally:
+        monkeypatch.undo()
+        _reload_config()

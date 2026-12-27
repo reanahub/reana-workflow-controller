@@ -21,7 +21,7 @@ from reana_commons.config import (
 )
 from reana_db.models import JobStatus, RunStatus
 from distutils.util import strtobool
-from typing import List
+from typing import List, Optional
 
 from reana_workflow_controller.version import __version__
 
@@ -769,10 +769,13 @@ WORKSPACE_DISPLAY_FILE_LIMIT = int(os.getenv("WORKSPACE_DISPLAY_FILE_LIMIT", "10
 """Maximum number of file entries returned by workspace listing endpoints."""
 
 
-def _get_positive_int_env_variable(env_variable: str, default: int) -> int:
+def _get_positive_int_env_variable(
+    env_variable: str, default: int, maximum: Optional[int] = None
+) -> int:
     """Return a positive integer environment variable value, or the default.
 
-    Invalid values and values below 1 fall back to the default, with a warning.
+    Invalid values, values below 1 and values above ``maximum`` fall back to the
+    default, with a warning.
     """
     env_value = os.getenv(env_variable)
     if env_value is None:
@@ -786,6 +789,15 @@ def _get_positive_int_env_variable(env_variable: str, default: int) -> int:
             "Invalid %s=%r; it must be a positive integer, falling back to %s.",
             env_variable,
             env_value,
+            default,
+        )
+        return default
+    if maximum is not None and value > maximum:
+        logging.warning(
+            "Invalid %s=%r; it must be at most %s, falling back to %s.",
+            env_variable,
+            env_value,
+            maximum,
             default,
         )
         return default
@@ -811,6 +823,15 @@ download in memory, so this bounds that memory. The default is 100000, as for
 workspace listings.
 """
 
+WORKSPACE_DIFF_MAX_DEPTH = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_DEPTH", 100, maximum=200
+)
+"""Directory nesting depth below which workspace comparisons do not descend.
+
+The comparison descends recursively, so the depth is at most 200, well within
+the recursion limit of Python. The default is 100.
+"""
+
 WORKSPACE_DIFF_MAX_ENTRIES = _get_positive_int_env_variable(
     "REANA_WORKSPACE_DIFF_MAX_ENTRIES", 100000
 )
@@ -833,6 +854,24 @@ WORKSPACE_DIFF_MAX_OUTPUT_SIZE = _get_positive_int_env_variable(
 """Size in bytes after which the output of a workspace comparison ends.
 
 The default is 10 MiB.
+"""
+
+WORKSPACE_DIFF_MAX_WARNINGS = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_WARNINGS", 100
+)
+"""Number of warnings about entries that a workspace comparison keeps.
+
+Further warnings are counted, and the reason why a comparison stops is always
+kept. The default is 100.
+"""
+
+WORKSPACE_DIFF_MAX_WARNINGS_SIZE = _get_positive_int_env_variable(
+    "REANA_WORKSPACE_DIFF_MAX_WARNINGS_SIZE", 256 * 1024
+)
+"""Size in bytes, as JSON strings, of the warnings that a comparison keeps.
+
+Further warnings are counted, and the reason why a comparison stops is always
+kept. The default is 256 KiB.
 """
 
 REANA_RUNTIME_FS_GROUP_CHANGE_POLICY = _parse_runtime_fs_group_change_policy(

@@ -30,7 +30,7 @@ from fnmatch import fnmatchcase
 from functools import wraps
 from itertools import islice
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Union
 from urllib.parse import quote
 from uuid import UUID
 
@@ -71,9 +71,12 @@ from reana_workflow_controller.config import (
     REANA_GITLAB_HOST,
     PREVIEWABLE_MIME_TYPE_PREFIXES,
     FORCE_GARBAGE_COLLECTION,
+    WORKSPACE_DIFF_MAX_DEPTH,
     WORKSPACE_DIFF_MAX_ENTRIES,
     WORKSPACE_DIFF_MAX_FILE_SIZE,
     WORKSPACE_DIFF_MAX_OUTPUT_SIZE,
+    WORKSPACE_DIFF_MAX_WARNINGS,
+    WORKSPACE_DIFF_MAX_WARNINGS_SIZE,
     WORKSPACE_DISPLAY_FILE_LIMIT,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
     WORKSPACE_DOWNLOAD_MAX_FILES,
@@ -98,9 +101,6 @@ HTCONDOR_FILE_TRANSFER_DIRECTORY_PATTERN = "reana_job.*.filetransfer"
 
 WORKSPACE_DIFF_READ_SIZE = 1024 * 1024
 """Bytes read from each file at a time when comparing workspaces."""
-
-WORKSPACE_DIFF_MAX_DEPTH = 100
-"""Directory nesting depth below which workspace comparisons do not descend."""
 
 
 def is_htcondor_file_transfer_path(path: Union[str, os.PathLike]) -> bool:
@@ -922,8 +922,28 @@ def _list_workspace_directory(directory_fd: int, limit: int, top_level: bool):
     return names
 
 
-def get_workspace_diff(workflow_a, workflow_b, brief=False, context_lines=5):
+class WorkspaceDiff(NamedTuple):
+    """Differences between two workspaces, and why they may be incomplete."""
+
+    listing: Optional[str]
+    """Differences in the format of ``diff -r``, or None if not compared."""
+
+    warnings: List[str]
+    """Reasons why the comparison is incomplete, empty if it is complete."""
+
+
+class _WorkspaceAccessError(Exception):
+    """A workspace that cannot be opened or listed as a whole."""
+
+
+def get_workspace_diff(
+    workflow_a, workflow_b, brief=False, context_lines=5
+) -> WorkspaceDiff:
     """Return differences between two workspaces.
+
+    The comparison is a best effort for workspaces that change while they are
+    compared. Every entry that cannot be compared adds a warning, so that an
+    empty list of warnings means a complete comparison.
 
     :param workflow_a: The first workflow to be compared.
     :type: reana_db.models.Workflow instance.
@@ -935,37 +955,46 @@ def get_workspace_diff(workflow_a, workflow_b, brief=False, context_lines=5):
                           the discovered differences.
     :type: Integer or string.
 
-    :rtype: String in the format of ``diff -r``, with ``diff -q -r`` for the
-            brief comparison and ``diff --unified -r`` otherwise.
+    :return: The differences, in the format of ``diff -r``, with ``diff -q -r``
+             for the brief comparison and ``diff --unified -r`` otherwise, or
+             None if the workspaces cannot be compared at all, and the reasons
+             why the comparison is incomplete.
     """
     if not brief:
         context_lines = get_workspace_diff_context_lines(context_lines)
         if context_lines is None:
             raise ValueError(WORKSPACE_DIFF_CONTEXT_LINES_ERROR)
-    for workflow in (workflow_a, workflow_b):
-        if not os.path.exists(workflow.workspace_path):
-            raise ValueError(
-                "Workspace of {} does not exist.".format(get_workflow_name(workflow))
-            )
     comparison = _WorkspaceComparison(
         (get_workflow_name(workflow_a), get_workflow_name(workflow_b)),
         brief,
         context_lines,
     )
     directory_fds = []
+    warnings = []
     try:
-        for workflow in (workflow_a, workflow_b):
-            directory_fds.append(
-                os.open(
-                    workflow.workspace_path,
-                    workspace.READ_SAFE_FLAGS | os.O_DIRECTORY,
+        for index, workflow in enumerate((workflow_a, workflow_b)):
+            try:
+                directory_fds.append(
+                    os.open(
+                        workflow.workspace_path,
+                        workspace.READ_SAFE_FLAGS | os.O_DIRECTORY,
+                    )
                 )
-            )
-        comparison.compare_directories(directory_fds)
+            except OSError as error:
+                warnings.append(comparison.get_workspace_access_warning(index, error))
+        if warnings:
+            return WorkspaceDiff(None, warnings)
+        try:
+            comparison.compare_directories(directory_fds)
+        except _WorkspaceAccessError as error:
+            return WorkspaceDiff(None, [str(error)])
+        if comparison.stop_message and not comparison.entry_count:
+            # The workspaces have too many entries to compare any of them.
+            return WorkspaceDiff(None, comparison.get_warnings())
     finally:
         for directory_fd in directory_fds:
             os.close(directory_fd)
-    return comparison.get_output()
+    return WorkspaceDiff(comparison.get_output(), comparison.get_warnings())
 
 
 def _get_workspace_entry_type(entry_stat: os.stat_result) -> str:
@@ -1022,7 +1051,8 @@ class _WorkspaceComparison:
 
     Every entry is opened relative to its parent directory, and symbolic links
     are compared as links. Only regular files are read. ``diff`` shows the line
-    differences of two files that it receives already opened.
+    differences of two files that it receives already opened. Entries that
+    cannot be compared, and limits that end the comparison, add warnings.
     """
 
     def __init__(self, labels, brief, context_lines):
@@ -1034,13 +1064,52 @@ class _WorkspaceComparison:
         self.output_size = 0
         self.entry_count = 0
         self.stop_message = None
+        self.warnings = []
+        self.warnings_size = 0
+        self.omitted_warning_count = 0
 
     def get_output(self) -> str:
-        """Return the output of the comparison."""
-        output = "".join(self.output)
+        """Return the differences found by the comparison."""
+        return "".join(self.output)
+
+    def get_warnings(self) -> List[str]:
+        """Return why the comparison is incomplete, keeping the reason it stopped."""
+        warnings = list(self.warnings)
+        if self.omitted_warning_count == 1:
+            warnings.append("A further warning was omitted.")
+        elif self.omitted_warning_count:
+            warnings.append(
+                f"A further {self.omitted_warning_count} warnings were omitted."
+            )
         if self.stop_message:
-            output += self.stop_message + "\n"
-        return output
+            warnings.append(self.stop_message)
+        return warnings
+
+    def get_workspace_access_warning(self, index: int, error: OSError) -> str:
+        """Return why the first or the second workspace cannot be opened."""
+        label = self._get_label(index, "")
+        if error.errno == errno.ENOENT:
+            return f"Workspace of {label} does not exist."
+        return f"Cannot open the workspace of {label}: {error.strerror or error}."
+
+    def _warn(self, warning: str) -> None:
+        """Add a warning about an entry, counting those above the warning limits."""
+        warning_size = len(json.dumps(warning))
+        if (
+            len(self.warnings) < WORKSPACE_DIFF_MAX_WARNINGS
+            and self.warnings_size + warning_size <= WORKSPACE_DIFF_MAX_WARNINGS_SIZE
+        ):
+            self.warnings.append(warning)
+            self.warnings_size += warning_size
+        else:
+            self.omitted_warning_count += 1
+
+    def _warn_changed(self, labels: List[str]) -> None:
+        """Warn about entries that changed during the comparison."""
+        self._warn(
+            f"Cannot compare {labels[0]} and {labels[1]}, as they changed during "
+            "the comparison."
+        )
 
     def _stop_output(self) -> None:
         """End the output, saying that it reached the output size limit."""
@@ -1081,10 +1150,11 @@ class _WorkspaceComparison:
 
     def _stop_listing(self) -> None:
         """End the comparison, saying that it reached the entry limit."""
-        self.stop_message = (
-            "The workspace comparison stops here, as the workspaces have more than "
-            f"{WORKSPACE_DIFF_MAX_ENTRIES} entries."
-        )
+        if not self.stop_message:
+            self.stop_message = (
+                "The workspace comparison stops here, as the workspaces have more "
+                f"than {WORKSPACE_DIFF_MAX_ENTRIES} entries."
+            )
 
     def compare_directories(
         self, directory_fds: List[int], relative_path: str = ""
@@ -1097,12 +1167,22 @@ class _WorkspaceComparison:
         directory that would exceed the limit is not compared at all, as the
         entries of a partial listing could appear to exist on one side only.
         """
+        if self.stop_message:
+            return
         remaining_entries = WORKSPACE_DIFF_MAX_ENTRIES - self.entry_count
         names = []
-        for directory_fd in directory_fds:
-            directory_names = _list_workspace_directory(
-                directory_fd, remaining_entries, top_level=not relative_path
-            )
+        for index, directory_fd in enumerate(directory_fds):
+            try:
+                directory_names = _list_workspace_directory(
+                    directory_fd, remaining_entries, top_level=not relative_path
+                )
+            except OSError as error:
+                if relative_path:
+                    raise
+                raise _WorkspaceAccessError(
+                    f"Cannot list the workspace of {self._get_label(index, '')}: "
+                    f"{error.strerror or error}."
+                ) from error
             if directory_names is None:
                 self._stop_listing()
                 return
@@ -1123,32 +1203,37 @@ class _WorkspaceComparison:
                     )
             if name in names[0] and name in names[1]:
                 entry_path = os.path.join(relative_path, name)
+                labels = [self._get_label(index, entry_path) for index in (0, 1)]
                 try:
-                    self._compare_entries(directory_fds, name, entry_path)
+                    self._compare_entries(directory_fds, name, entry_path, labels)
                 except OSError as error:
                     if error.errno in WORKSPACE_DIFF_CHANGED_ENTRY_ERRORS:
-                        # The entry changed during the comparison.
+                        self._warn_changed(labels)
                         continue
-                    self._write(
-                        f"Cannot compare {self._get_label(0, entry_path)} and "
-                        f"{self._get_label(1, entry_path)}: "
-                        f"{error.strerror or error}\n"
+                    self._warn(
+                        f"Cannot compare {labels[0]} and {labels[1]}: "
+                        f"{error.strerror or error}."
                     )
 
     def _compare_entries(
-        self, directory_fds: List[int], name: str, relative_path: str
+        self,
+        directory_fds: List[int],
+        name: str,
+        relative_path: str,
+        labels: List[str],
     ) -> None:
         """Compare the entries called ``name`` of two open directories."""
         entry_stats = [
             os.lstat(name, dir_fd=directory_fd) for directory_fd in directory_fds
         ]
         modes = [entry_stat.st_mode for entry_stat in entry_stats]
-        labels = [self._get_label(index, relative_path) for index in (0, 1)]
         if all(stat.S_ISDIR(mode) for mode in modes):
             if relative_path.count(os.sep) >= WORKSPACE_DIFF_MAX_DEPTH:
-                self._write(
+                levels = "level" if WORKSPACE_DIFF_MAX_DEPTH == 1 else "levels"
+                self._warn(
                     f"Directories {labels[0]} and {labels[1]} are not compared, as "
-                    f"they are nested more than {WORKSPACE_DIFF_MAX_DEPTH} levels deep\n"
+                    f"they are nested more than {WORKSPACE_DIFF_MAX_DEPTH} {levels} "
+                    "deep."
                 )
                 return
             subdirectory_fds = []
@@ -1166,7 +1251,7 @@ class _WorkspaceComparison:
                 for subdirectory_fd in subdirectory_fds:
                     os.close(subdirectory_fd)
         elif all(stat.S_ISREG(mode) for mode in modes):
-            self._compare_files(directory_fds, name, labels)
+            self._compare_files(directory_fds, name, labels, entry_stats)
         elif all(stat.S_ISLNK(mode) for mode in modes):
             targets = [
                 os.readlink(name, dir_fd=directory_fd) for directory_fd in directory_fds
@@ -1181,11 +1266,24 @@ class _WorkspaceComparison:
                 f"File {labels[0]} is a {entry_types[0]} "
                 f"while file {labels[1]} is a {entry_types[1]}\n"
             )
+        else:
+            entry_type = _get_workspace_entry_type(entry_stats[0])
+            self._warn(
+                f"Files {labels[0]} and {labels[1]} are not compared, as they are "
+                f"{entry_type}s."
+            )
 
     def _compare_files(
-        self, directory_fds: List[int], name: str, labels: List[str]
+        self,
+        directory_fds: List[int],
+        name: str,
+        labels: List[str],
+        entry_stats: List[os.stat_result],
     ) -> None:
-        """Compare the regular files called ``name`` of two open directories."""
+        """Compare the regular files called ``name`` of two open directories.
+
+        Files replaced after ``entry_stats`` were taken are not compared.
+        """
         file_fds = []
         try:
             for directory_fd in directory_fds:
@@ -1193,7 +1291,13 @@ class _WorkspaceComparison:
                     os.open(name, workspace.READ_SAFE_FLAGS, dir_fd=directory_fd)
                 )
             file_stats = [os.fstat(file_fd) for file_fd in file_fds]
-            if not all(stat.S_ISREG(file_stat.st_mode) for file_stat in file_stats):
+            if not all(
+                stat.S_ISREG(file_stat.st_mode)
+                and (file_stat.st_dev, file_stat.st_ino)
+                == (entry_stat.st_dev, entry_stat.st_ino)
+                for file_stat, entry_stat in zip(file_stats, entry_stats)
+            ):
+                self._warn_changed(labels)
                 return
             if file_stats[0].st_size == file_stats[1].st_size and _have_same_content(
                 file_fds
@@ -1240,9 +1344,23 @@ class _WorkspaceComparison:
             output_is_cut = len(output) == output_size_limit
             if output_is_cut:
                 process.kill()
-        differences = output.decode("utf-8", errors="replace")
         if output_is_cut:
+            differences = output.decode("utf-8", errors="replace")
             differences = differences[: differences.rfind("\n") + 1]
+        elif process.returncode not in (0, 1):
+            # The files differ, as their contents were compared already.
+            self._write(f"Files {labels[0]} and {labels[1]} differ\n")
+            if process.returncode < 0:
+                reason = f"diff stopped with signal {-process.returncode}"
+            else:
+                reason = f"diff exited with status {process.returncode}"
+            self._warn(
+                f"Cannot show the line differences of {labels[0]} and {labels[1]}, "
+                f"as {reason}."
+            )
+            return
+        else:
+            differences = output.decode("utf-8", errors="replace")
         if differences.startswith("Binary files "):
             self._write(f"Binary files {labels[0]} and {labels[1]} differ\n")
         elif differences:
@@ -1252,6 +1370,9 @@ class _WorkspaceComparison:
             )
         elif not output_is_cut and process.returncode != 0:
             self._write(f"Files {labels[0]} and {labels[1]} differ\n")
+        elif not output_is_cut:
+            # The files differed before diff read them, so they changed since.
+            self._warn_changed(labels)
         if output_is_cut:
             self._stop_output()
 

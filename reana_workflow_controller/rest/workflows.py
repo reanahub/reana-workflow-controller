@@ -896,7 +896,8 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b):  # noqa
             returned.
           schema:
             type: object
-            required: [reana_specification, workspace_listing]
+            required:
+              [reana_specification, workspace_listing, workspace_warnings]
             properties:
               reana_specification:
                 type: object
@@ -910,9 +911,21 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b):  # noqa
                     type: string
               workspace_listing:
                 type: string
+                x-nullable: true
                 description: >-
                   Differences between the two workspaces, as the text of a
-                  recursive diff. Empty when there are no differences.
+                  recursive diff. Empty when there are no differences. Null
+                  when the workspaces cannot be compared at all, for example
+                  when a workspace does not exist.
+              workspace_warnings:
+                type: array
+                description: >-
+                  Reasons why the workspace comparison is incomplete, such as
+                  entries that cannot be read or limits that end the
+                  comparison. Empty if and only if the workspace comparison is
+                  complete. Every warning means an incomplete comparison.
+                items:
+                  type: string
           examples:
             application/json:
               {
@@ -925,7 +938,8 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b):  # noqa
                   "outputs": [],
                   "workflow": []
                 },
-                "workspace_listing": "Only in myanalysis.1: code\n"
+                "workspace_listing": "Only in myanalysis.1: code\n",
+                "workspace_warnings": []
               }
         400:
           description: >-
@@ -976,17 +990,14 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b):  # noqa
         if not workflow_id_or_name_a or not workflow_id_or_name_b:
             raise ValueError("Workflow id or name is not supplied")
         specification_diff = get_specification_diff(workflow_a, workflow_b)
-
-        try:
-            workspace_diff = get_workspace_diff(
-                workflow_a, workflow_b, brief, context_lines
-            )
-        except ValueError as e:
-            workspace_diff = str(e)
+        workspace_diff = get_workspace_diff(
+            workflow_a, workflow_b, brief, context_lines
+        )
 
         response = {
             "reana_specification": specification_diff,
-            "workspace_listing": workspace_diff,
+            "workspace_listing": workspace_diff.listing,
+            "workspace_warnings": workspace_diff.warnings,
         }
         return jsonify(response)
     except REANAWorkflowControllerError as e:

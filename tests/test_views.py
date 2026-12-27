@@ -11,6 +11,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import uuid
 from zipfile import ZipFile
 
@@ -2227,7 +2228,32 @@ def test_get_workflow_diff_without_differences(
             section: [] for section in workflow.reana_specification
         },
         "workspace_listing": "",
+        "workspace_warnings": [],
     }
+
+
+def test_get_workflow_diff_with_missing_workspace(
+    app, user0, sample_yadage_workflow_in_db, sample_serial_workflow_in_db
+):
+    """Keep the specification differences when a workspace does not exist."""
+    workflow_a, workflow_b = sample_serial_workflow_in_db, sample_yadage_workflow_in_db
+    os.makedirs(workflow_a.workspace_path, exist_ok=True)
+    shutil.rmtree(workflow_b.workspace_path, ignore_errors=True)
+    with app.test_client() as client:
+        res = client.get(
+            url_for(
+                "workflows.get_workflow_diff",
+                workflow_id_or_name_a=workflow_a.id_,
+                workflow_id_or_name_b=workflow_b.id_,
+            ),
+            query_string={"user": user0.id_},
+        )
+    assert res.status_code == 200
+    assert res.json["reana_specification"]["workflow"]
+    assert res.json["workspace_listing"] is None
+    assert res.json["workspace_warnings"] == [
+        f"Workspace of {workflow_b.name}.{workflow_b.run_number} does not exist."
+    ]
 
 
 def test_get_workspace_diff(
