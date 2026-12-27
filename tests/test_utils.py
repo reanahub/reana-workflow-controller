@@ -46,6 +46,7 @@ from reana_workflow_controller.rest.utils import (
     delete_workflow,
     download_files_recursive_wildcard,
     get_previewable_mime_type,
+    get_specification_diff,
     get_workspace_diff,
     is_htcondor_file_transfer_path,
     list_directory_files,
@@ -1199,3 +1200,54 @@ def test_mv_files(
 def test_compose_reana_url(hostname, hostport, expected_url):
     """Test composing base reana url."""
     assert compose_reana_url(hostname, hostport) == expected_url
+
+
+@pytest.mark.parametrize(
+    "a_has_outputs, expected_outputs",
+    [
+        (False, ["@@ -0,0 +1 @@\n", "+{'files': ['result.txt']}"]),
+        (True, ["@@ -1 +0,0 @@\n", "-{'files': ['result.txt']}"]),
+    ],
+    ids=["added", "removed"],
+)
+def test_specification_diff_covers_sections_of_both_workflows(
+    a_has_outputs, expected_outputs
+):
+    """A section that only one workflow has shows as added or removed."""
+    workflow = {"type": "serial", "specification": {"steps": []}}
+    with_outputs = SimpleNamespace(
+        reana_specification={
+            "workflow": workflow,
+            "outputs": {"files": ["result.txt"]},
+        },
+        input_parameters={},
+    )
+    without_outputs = SimpleNamespace(
+        reana_specification={"workflow": workflow}, input_parameters={}
+    )
+    workflow_a, workflow_b = (
+        (with_outputs, without_outputs)
+        if a_has_outputs
+        else (without_outputs, with_outputs)
+    )
+    assert get_specification_diff(workflow_a, workflow_b) == {
+        "outputs": expected_outputs,
+        "workflow": [],
+    }
+
+
+def test_specification_diff_shows_start_parameters_without_inputs_section():
+    """Parameters given at start count as inputs, also without the section."""
+    workflow = {"type": "serial", "specification": {"steps": []}}
+    workflow_a = SimpleNamespace(
+        reana_specification={"workflow": workflow, "inputs": {}},
+        input_parameters={},
+    )
+    workflow_b = SimpleNamespace(
+        reana_specification={"workflow": workflow},
+        input_parameters={"nevents": 200000},
+    )
+    assert get_specification_diff(workflow_a, workflow_b) == {
+        "inputs": ["@@ -1 +1 @@\n", "-{}", "+{'parameters': {'nevents': 200000}}"],
+        "workflow": [],
+    }

@@ -2176,17 +2176,18 @@ def test_get_workflow_diff(
         )
         assert res.status_code == 200
         response_data = json.loads(res.get_data(as_text=True))
-        assert "reana_specification" in response_data
-        assert "workspace_listing" in response_data
-        workflow_diff = json.loads(response_data["reana_specification"])["workflow"]
-        entire_diff_as_string = "".join(str(e) for e in workflow_diff)
+        assert isinstance(response_data["workspace_listing"], str)
+        specification_diff = response_data["reana_specification"]
+        assert isinstance(specification_diff, dict)
+        assert all(
+            isinstance(lines, list) and all(isinstance(line, str) for line in lines)
+            for lines in specification_diff.values()
+        )
+        workflow_diff = specification_diff["workflow"]
+        entire_diff_as_string = "".join(workflow_diff)
         # the following should be present in the diff
-        assert "serial" in "".join(
-            str(e) for e in json.loads(response_data["reana_specification"])["workflow"]
-        )
-        assert "yadage" in "".join(
-            str(e) for e in json.loads(response_data["reana_specification"])["workflow"]
-        )
+        assert "serial" in entire_diff_as_string
+        assert "yadage" in entire_diff_as_string
         assert (
             json.dumps(
                 sample_serial_workflow_in_db.reana_specification["workflow"][
@@ -2203,7 +2204,30 @@ def test_get_workflow_diff(
             ]["first"]
             in entire_diff_as_string
         )
-        print("done")
+
+
+def test_get_workflow_diff_without_differences(
+    app, user0, sample_serial_workflow_in_db
+):
+    """Comparing a workflow with itself gives empty sections and listing."""
+    workflow = sample_serial_workflow_in_db
+    os.makedirs(workflow.workspace_path, exist_ok=True)
+    with app.test_client() as client:
+        res = client.get(
+            url_for(
+                "workflows.get_workflow_diff",
+                workflow_id_or_name_a=workflow.id_,
+                workflow_id_or_name_b=workflow.id_,
+            ),
+            query_string={"user": user0.id_},
+        )
+    assert res.status_code == 200
+    assert res.json == {
+        "reana_specification": {
+            section: [] for section in workflow.reana_specification
+        },
+        "workspace_listing": "",
+    }
 
 
 def test_get_workspace_diff(

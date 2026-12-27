@@ -400,16 +400,25 @@ def get_specification_diff(workflow_a, workflow_b, output_format="unified"):
     elif output_format == "html":
         diff_method = getattr(difflib, "HtmlDiff")
 
-    specification_diff = dict.fromkeys(workflow_a.reana_specification.keys())
-    for section in specification_diff:
+    def _section_lines(workflow, section):
+        # A missing section has no lines, so that adding or removing it shows
+        # as a plain addition or removal. Inputs include the parameters given
+        # when starting the workflow.
         if section == "inputs":
-            section_value_a = _aggregated_inputs(workflow_a)
-            section_value_b = _aggregated_inputs(workflow_b)
+            section_value = _aggregated_inputs(workflow)
+            if not section_value and section not in workflow.reana_specification:
+                return []
+        elif section in workflow.reana_specification:
+            section_value = workflow.reana_specification[section]
         else:
-            section_value_a = workflow_a.reana_specification.get(section, "")
-            section_value_b = workflow_b.reana_specification.get(section, "")
-        section_a = pprint.pformat(section_value_a).splitlines()
-        section_b = pprint.pformat(section_value_b).splitlines()
+            return []
+        return pprint.pformat(section_value).splitlines()
+
+    sections = set(workflow_a.reana_specification) | set(workflow_b.reana_specification)
+    specification_diff = {}
+    for section in sorted(sections):
+        section_a = _section_lines(workflow_a, section)
+        section_b = _section_lines(workflow_b, section)
         # skip first 2 lines of diff relevant if input comes from files
         specification_diff[section] = list(diff_method(section_a, section_b))[2:]
     return specification_diff
