@@ -27,7 +27,7 @@ from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
 from fnmatch import fnmatchcase
-from functools import wraps
+from functools import partial, wraps
 from itertools import islice
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Union
@@ -394,7 +394,8 @@ def get_specification_diff(workflow_a, workflow_b, output_format="unified"):
         )
 
     if output_format == "unified":
-        diff_method = getattr(difflib, "unified_diff")
+        # Each line has no line break, as the hunk headers then need none.
+        diff_method = partial(difflib.unified_diff, lineterm="")
     elif output_format == "context":
         diff_method = getattr(difflib, "context_diff")
     elif output_format == "html":

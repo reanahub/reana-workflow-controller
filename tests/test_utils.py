@@ -1496,8 +1496,8 @@ def test_compose_reana_url(hostname, hostport, expected_url):
 @pytest.mark.parametrize(
     "a_has_outputs, expected_outputs",
     [
-        (False, ["@@ -0,0 +1 @@\n", "+{'files': ['result.txt']}"]),
-        (True, ["@@ -1 +0,0 @@\n", "-{'files': ['result.txt']}"]),
+        (False, ["@@ -0,0 +1 @@", "+{'files': ['result.txt']}"]),
+        (True, ["@@ -1 +0,0 @@", "-{'files': ['result.txt']}"]),
     ],
     ids=["added", "removed"],
 )
@@ -1539,6 +1539,6 @@ def test_specification_diff_shows_start_parameters_without_inputs_section():
         input_parameters={"nevents": 200000},
     )
     assert get_specification_diff(workflow_a, workflow_b) == {
-        "inputs": ["@@ -1 +1 @@\n", "-{}", "+{'parameters': {'nevents': 200000}}"],
+        "inputs": ["@@ -1 +1 @@", "-{}", "+{'parameters': {'nevents': 200000}}"],
         "workflow": [],
     }
