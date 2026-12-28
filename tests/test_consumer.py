@@ -20,6 +20,7 @@ from reana_commons.config import MQ_DEFAULT_QUEUES
 from reana_commons.consumer import BaseConsumer
 from reana_commons.publisher import WorkflowStatusPublisher
 from reana_commons.k8s.secrets import UserSecrets, Secret
+from reana_db.database import Session
 from reana_db.models import RunStatus, Workflow
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -32,7 +33,10 @@ from reana_workflow_controller.consumer import (
     _get_workflow_engine_pod_logs,
     _update_commit_status,
 )
-from reana_workflow_controller.errors import REANAWorkflowControllerError
+from reana_workflow_controller.errors import (
+    REANAWorkflowControllerError,
+    REANAWorkflowStopError,
+)
 from reana_workflow_controller.rest.utils import stop_workflow
 
 
@@ -58,7 +62,7 @@ def test_workflow_finish_and_kubernetes_not_available(
     k8s_corev1_api_client_mock.list_namespaced_pod.return_value = Mock(items=[])
     k8s_batchv1_api_client_mock = Mock()
     k8s_batchv1_api_client_mock.delete_namespaced_job = Mock(
-        side_effect=ApiException(reason="Could not delete job.", status=404)
+        side_effect=ApiException(reason="Could not delete job.", status=500)
     )
     with patch(
         "reana_workflow_controller.consumer.current_k8s_corev1_api_client",
@@ -389,6 +393,160 @@ def test_stop_of_a_workflow_finished_meanwhile_is_refused(
         with pytest.raises(REANAWorkflowControllerError, match="is not running"):
             stop_workflow(workflow)
     assert _stored_workflow(workflow.id_).status == "finished"
+    act_on_workflow_status_change.assert_not_called()
+
+
+def _stored_stop_times(workflow_id):
+    """Return the stored stop and end times of a workflow."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT run_stopped_at, run_finished_at"
+                    " FROM __reana.workflow WHERE id_ = :id"
+                ),
+                {"id": str(workflow_id)},
+            ).one()
+    finally:
+        engine.dispose()
+
+
+def test_stop_keeps_the_workflow_running_until_its_job_is_deleted(
+    session, sample_serial_workflow_in_db
+):
+    """Store nothing when the job cannot be deleted, and stop on a retry."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    batch_api = Mock()
+    batch_api.delete_namespaced_job.side_effect = [
+        ApiException(reason="Forbidden", status=403),
+        None,
+    ]
+    with patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client",
+        batch_api,
+    ), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ), patch(
+        "reana_workflow_controller.rest.utils._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        with pytest.raises(REANAWorkflowStopError, match="Please try again"):
+            stop_workflow(workflow)
+        status, logs, _, _ = _stored_workflow(workflow.id_)
+        assert status == "running"
+        assert not logs
+        assert _stored_stop_times(workflow.id_) == (None, None)
+        act_on_workflow_status_change.assert_not_called()
+
+        stop_workflow(workflow)
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "stopped"
+    assert logs == "engine logs\n"
+    run_stopped_at, run_finished_at = _stored_stop_times(workflow.id_)
+    assert run_stopped_at and run_stopped_at == run_finished_at
+    assert batch_api.delete_namespaced_job.call_count == 2
+    act_on_workflow_status_change.assert_called_once_with(
+        workflow, RunStatus.stopped, delete_job=False
+    )
+
+
+def test_stop_reports_a_stopped_status_that_cannot_be_stored(
+    session, sample_serial_workflow_in_db
+):
+    """Report a failed commit after the job deletion safely, and stop on a retry."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    batch_api = Mock()
+    batch_api.delete_namespaced_job.side_effect = [
+        None,
+        ApiException(reason="Not Found", status=404),
+    ]
+    with patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client",
+        batch_api,
+    ), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ), patch(
+        "reana_workflow_controller.rest.utils._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        with patch(
+            "reana_workflow_controller.rest.utils.Session", wraps=Session
+        ) as session_mock:
+            session_mock.commit.side_effect = SQLAlchemyError(
+                "UPDATE __reana.workflow SET logs='engine logs'"
+            )
+            with pytest.raises(REANAWorkflowStopError) as error:
+                stop_workflow(workflow)
+        assert str(error.value) == (
+            f"Workflow {workflow.id_} could not be stopped. Please try again."
+        )
+        status, logs, _, _ = _stored_workflow(workflow.id_)
+        assert status == "running"
+        assert not logs
+        act_on_workflow_status_change.assert_not_called()
+
+        stop_workflow(workflow)
+    assert _stored_workflow(workflow.id_).status == "stopped"
+    assert batch_api.delete_namespaced_job.call_count == 2
+    act_on_workflow_status_change.assert_called_once_with(
+        workflow, RunStatus.stopped, delete_job=False
+    )
+
+
+def test_stop_of_a_workflow_whose_job_is_gone(session, sample_serial_workflow_in_db):
+    """Stop a workflow whose job does not exist any more."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    batch_api = Mock()
+    batch_api.delete_namespaced_job.side_effect = ApiException(
+        reason="Not Found", status=404
+    )
+    with patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client",
+        batch_api,
+    ), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ):
+        stop_workflow(workflow)
+    assert _stored_workflow(workflow.id_).status == "stopped"
+    batch_api.delete_namespaced_job.assert_called_once()
+
+
+def test_stop_of_a_workflow_finished_during_job_deletion_is_refused(
+    session, sample_serial_workflow_in_db
+):
+    """Keep a final status stored while the job was deleted."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+
+    def delete_job(**kwargs):
+        _store_status(workflow.id_, RunStatus.finished)
+
+    batch_api = Mock()
+    batch_api.delete_namespaced_job.side_effect = delete_job
+    with patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client",
+        batch_api,
+    ), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ), patch(
+        "reana_workflow_controller.rest.utils._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        with pytest.raises(REANAWorkflowControllerError, match="is not running"):
+            stop_workflow(workflow)
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "finished"
+    assert not logs
+    assert _stored_stop_times(workflow.id_) == (None, None)
     act_on_workflow_status_change.assert_not_called()
 
 

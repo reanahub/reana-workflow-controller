@@ -16,6 +16,7 @@ import logging
 from datetime import datetime
 
 import requests
+from kubernetes.client.rest import ApiException
 from reana_commons.config import REANA_RUNTIME_KUBERNETES_NAMESPACE
 from reana_commons.consumer import BaseConsumer
 from reana_commons.k8s.api_client import (
@@ -149,16 +150,20 @@ class JobStatusConsumer(BaseConsumer):
             )
 
 
-def _update_workflow_status(workflow, status, logs):
+def _update_workflow_status(workflow, status, logs, delete_job=False):
     """Prepare a workflow status change, with its logs, for the next commit.
 
     For a final status, add the engine logs, so that they are stored together
     with the status. Commit the session, then call
     ``_act_on_workflow_status_change`` when the status changed.
 
+    :param delete_job: Whether to delete the workflow job of a final status
+        before changing the workflow, so that a failed deletion changes
+        nothing.
     :return: Whether the status of the workflow changed.
     :raises REANAWorkflowControllerError: The workflow cannot take the status
-        any more, as its status changed while the engine logs were fetched.
+        any more, as its status changed while the engine logs were fetched or
+        the job was deleted.
     """
     if workflow.status == status:
         return False
@@ -170,12 +175,10 @@ def _update_workflow_status(workflow, status, logs):
         # the status listener of reana-db commits nothing in the meantime.
         terminated_at = datetime.now()
         engine_logs = _fetch_workflow_engine_logs(workflow)
-        Session.refresh(workflow)
-        if workflow.status == status or not workflow.can_transition_to(status):
-            raise REANAWorkflowControllerError(
-                f"Cannot transition workflow {workflow.id_}"
-                f" from status {workflow.status} to {status}."
-            )
+        _check_status_change(workflow, status)
+        if delete_job:
+            _delete_workflow_job(workflow.id_)
+            _check_status_change(workflow, status)
 
     workflow.status = status
     if logs:
@@ -190,11 +193,27 @@ def _update_workflow_status(workflow, status, logs):
     return True
 
 
-def _act_on_workflow_status_change(workflow, status):
+def _check_status_change(workflow, status):
+    """Check that the stored workflow can still take a status.
+
+    :raises REANAWorkflowControllerError: The workflow cannot take the status.
+    """
+    Session.refresh(workflow)
+    if workflow.status == status or not workflow.can_transition_to(status):
+        raise REANAWorkflowControllerError(
+            f"Cannot transition workflow {workflow.id_}"
+            f" from status {workflow.status} to {status}."
+        )
+
+
+def _act_on_workflow_status_change(workflow, status, delete_job=True):
     """Clean up and update the commit status after a committed status change.
 
     Delete the workflow job first, as it stops the execution of the workflow,
     and carry on with each step even if an earlier one fails.
+
+    :param delete_job: Whether to delete the workflow job of a final status,
+        unless it was deleted before the status change.
     """
     # Take the UUID from the identity of the workflow, which stays known after
     # the commit, so that deleting the job does not depend on the database.
@@ -203,7 +222,7 @@ def _act_on_workflow_status_change(workflow, status):
     # full; GitLab errors are logged without the request address they repeat.
     steps = []
     if status not in ALIVE_STATUSES:
-        if RunStatus.should_cleanup_job(status):
+        if delete_job and RunStatus.should_cleanup_job(status):
             steps.append(
                 ("delete the job", True, lambda: _delete_workflow_job(workflow_id))
             )
@@ -366,14 +385,18 @@ def _is_job_id_list(entry):
 
 
 def _delete_workflow_job(workflow_id) -> None:
-    """Delete the Kubernetes job that runs a workflow."""
+    """Delete the Kubernetes job that runs a workflow, if it still exists."""
     job_name = build_unique_component_name("run-batch", workflow_id)
-    current_k8s_batchv1_api_client.delete_namespaced_job(
-        name=job_name,
-        namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-        propagation_policy="Background",
-        _request_timeout=_kubernetes_request_timeout(),
-    )
+    try:
+        current_k8s_batchv1_api_client.delete_namespaced_job(
+            name=job_name,
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            propagation_policy="Background",
+            _request_timeout=_kubernetes_request_timeout(),
+        )
+    except ApiException as e:
+        if e.status != 404:
+            raise
 
 
 def _get_workflow_engine_pod_logs(workflow: Workflow) -> str:

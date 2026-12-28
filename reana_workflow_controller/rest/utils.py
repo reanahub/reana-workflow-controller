@@ -89,6 +89,7 @@ from reana_workflow_controller.errors import (
     REANAWorkflowControllerError,
     REANAWorkflowDeletionError,
     REANAWorkflowStatusError,
+    REANAWorkflowStopError,
 )
 from reana_workflow_controller.workflow_run_manager import KubernetesWorkflowRunManager
 
@@ -174,19 +175,38 @@ def start_workflow(workflow, parameters):
 
 
 def stop_workflow(workflow):
-    """Stop a given workflow."""
-    message = ("Workflow {id_} is not running.").format(id_=workflow.id_)
+    """Stop a given workflow.
+
+    Delete the workflow job before storing the stopped status, so that the
+    workflow remains marked as running, and the user can retry, if the
+    deletion fails.
+
+    :raises REANAWorkflowControllerError: The workflow is not running.
+    :raises REANAWorkflowStopError: The workflow job could not be deleted, or
+        the stopped status could not be stored.
+    """
+    workflow_id = workflow.id_
+    message = ("Workflow {id_} is not running.").format(id_=workflow_id)
     if not workflow.can_transition_to(RunStatus.stopped):
         raise REANAWorkflowControllerError(message)
     try:
-        status_changed = _update_workflow_status(workflow, RunStatus.stopped, logs="")
+        status_changed = _update_workflow_status(
+            workflow, RunStatus.stopped, logs="", delete_job=True
+        )
+        Session.commit()
     except REANAWorkflowControllerError:
-        # The workflow ended while its engine logs were fetched.
+        # The workflow ended while its engine logs were fetched or its job
+        # was deleted.
         Session.rollback()
         raise REANAWorkflowControllerError(message)
-    Session.commit()
+    except Exception:
+        Session.rollback()
+        logging.exception(f"Could not stop workflow {workflow_id}.")
+        raise REANAWorkflowStopError(
+            f"Workflow {workflow_id} could not be stopped. Please try again."
+        )
     if status_changed:
-        _act_on_workflow_status_change(workflow, RunStatus.stopped)
+        _act_on_workflow_status_change(workflow, RunStatus.stopped, delete_job=False)
 
 
 def get_workflow_name(workflow):

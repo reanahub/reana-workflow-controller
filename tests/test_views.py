@@ -20,6 +20,7 @@ import mock
 import pytest
 import requests
 from flask import url_for
+from kubernetes.client.rest import ApiException
 from reana_commons.config import WORKFLOW_RUNTIME_USER_GID, WORKFLOW_RUNTIME_USER_UID
 from reana_commons.k8s.secrets import Secret, UserSecrets
 from reana_db.database import Session
@@ -1415,6 +1416,36 @@ def test_stop_workflow_despite_gitlab_errors(
     assert res.json["status"] == "stopped"
     assert workflow.status == RunStatus.stopped
     batch_api_mock.delete_namespaced_job.assert_called_once()
+
+
+def test_stop_workflow_reports_failed_job_deletion(
+    app, user0, sample_serial_workflow_in_db, session
+):
+    """Report a stop that failed, and keep the workflow running."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    with app.test_client() as client, mock.patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client"
+    ) as batch_api_mock, mock.patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ):
+        batch_api_mock.delete_namespaced_job.side_effect = ApiException(
+            reason="Internal Server Error", status=500
+        )
+        res = client.put(
+            url_for(
+                "statuses.set_workflow_status",
+                workflow_id_or_name=workflow.name,
+            ),
+            query_string={"user": user0.id_, "status": "stop"},
+        )
+    assert res.status_code == 500
+    assert res.json["message"] == (
+        f"Workflow {workflow.id_} could not be stopped. Please try again."
+    )
+    assert workflow.status == RunStatus.running
 
 
 def test_set_workflow_status_unauthorized(
