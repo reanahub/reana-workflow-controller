@@ -13,11 +13,9 @@ from __future__ import absolute_import
 import copy
 import json
 import logging
-import uuid
 from datetime import datetime
 
 import requests
-from kubernetes.client.rest import ApiException
 from reana_commons.config import REANA_RUNTIME_KUBERNETES_NAMESPACE
 from reana_commons.consumer import BaseConsumer
 from reana_commons.k8s.api_client import (
@@ -27,12 +25,14 @@ from reana_commons.k8s.api_client import (
 from reana_commons.k8s.secrets import UserSecretsStore
 from reana_commons.utils import build_unique_component_name
 from reana_db.database import Session
-from reana_db.models import Job, Workflow, RunStatus, Service
+from reana_db.models import Workflow, RunStatus
+from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.attributes import flag_modified
 
 from reana_workflow_controller.config import (
     ALIVE_STATUSES,
+    GITLAB_REQUEST_TIMEOUT,
     KUBERNETES_REQUEST_CONNECT_TIMEOUT,
     KUBERNETES_REQUEST_READ_TIMEOUT,
     PROGRESS_STATUSES,
@@ -191,30 +191,62 @@ def _update_workflow_status(workflow, status, logs):
 
 
 def _act_on_workflow_status_change(workflow, status):
-    """Update the commit status and clean up after a committed status change."""
+    """Clean up and update the commit status after a committed status change.
+
+    Delete the workflow job first, as it stops the execution of the workflow,
+    and carry on with each step even if an earlier one fails.
+    """
+    # Take the UUID from the identity of the workflow, which stays known after
+    # the commit, so that deleting the job does not depend on the database.
+    workflow_id = inspect(workflow).identity[0]
+    # Each step has a description, and says whether its errors are logged in
+    # full; GitLab errors are logged without the request address they repeat.
+    steps = []
+    if status not in ALIVE_STATUSES:
+        if RunStatus.should_cleanup_job(status):
+            steps.append(
+                ("delete the job", True, lambda: _delete_workflow_job(workflow_id))
+            )
+        steps.append(
+            (
+                "clean up the Dask resources",
+                True,
+                lambda: _delete_dask_resources(workflow),
+            )
+        )
+    steps.append(
+        (
+            "update the GitLab commit status",
+            False,
+            lambda: _update_gitlab_commit_status(workflow, status),
+        )
+    )
+
+    for description, log_details, step in steps:
+        try:
+            step()
+        except Exception as e:
+            # Keep the session usable after a failed database operation.
+            Session.rollback()
+            message = f"Could not {description} of workflow {workflow_id}"
+            if log_details:
+                logging.exception(f"{message}.")
+            else:
+                logging.error(f"{message}: {type(e).__name__}.")
+    # End the transaction that reading the workflow started.
+    Session.rollback()
+
+
+def _delete_dask_resources(workflow):
+    """Delete the Dask cluster of a workflow, if it has one."""
+    if requires_dask(workflow):
+        delete_dask_cluster(workflow.id_, workflow.owner_id)
+
+
+def _update_gitlab_commit_status(workflow, status):
+    """Update the commit status of a workflow launched from GitLab."""
     if workflow.git_ref:
         _update_commit_status(workflow, status)
-
-    if status in ALIVE_STATUSES:
-        return
-
-    if requires_dask(workflow):
-        # Clean up the workflow job even if Dask resources remain.
-        try:
-            delete_dask_cluster(workflow.id_, workflow.owner_id)
-        except Exception:
-            logging.exception(
-                f"Could not clean up Dask resources for workflow {workflow.id_}."
-            )
-
-    if RunStatus.should_cleanup_job(status):
-        try:
-            _delete_workflow_job(workflow)
-        except ApiException as e:
-            logging.error(
-                f"Could not clean up workflow job for workflow {workflow.id_}. "
-                f"Error: {e}"
-            )
 
 
 def _without_nul(logs):
@@ -234,6 +266,7 @@ def _fetch_workflow_engine_logs(workflow):
 
 
 def _update_commit_status(workflow, status):
+    """Update the GitLab commit status of a workflow launched from GitLab."""
     if status == RunStatus.finished:
         state = "success"
     elif status == RunStatus.failed:
@@ -261,11 +294,11 @@ def _update_commit_status(workflow, status):
         f"target_url={target_url}&name={system_name}"
     )
 
-    res = requests.post(commit_status_url)
+    res = requests.post(commit_status_url, timeout=GITLAB_REQUEST_TIMEOUT)
     if res.status_code >= 400:
         logging.error(
             f"Failed to update commit status for workflow {workflow.id_}: "
-            f"status code {res.status_code}, content {res.text}"
+            f"status code {res.status_code}"
         )
 
 
@@ -332,12 +365,14 @@ def _is_job_id_list(entry):
     )
 
 
-def _delete_workflow_job(workflow: Workflow) -> None:
-    job_name = build_unique_component_name("run-batch", workflow.id_)
+def _delete_workflow_job(workflow_id) -> None:
+    """Delete the Kubernetes job that runs a workflow."""
+    job_name = build_unique_component_name("run-batch", workflow_id)
     current_k8s_batchv1_api_client.delete_namespaced_job(
         name=job_name,
         namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
         propagation_policy="Background",
+        _request_timeout=_kubernetes_request_timeout(),
     )
 
 

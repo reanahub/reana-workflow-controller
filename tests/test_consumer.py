@@ -8,9 +8,11 @@
 
 """REANA Workflow Controller consumer tests."""
 
+import logging
 from datetime import datetime, timedelta
 
 import pytest
+import requests
 from flask import current_app
 from kubernetes.client.rest import ApiException
 from mock import Mock, patch
@@ -26,6 +28,7 @@ from urllib3.exceptions import ReadTimeoutError
 from reana_workflow_controller.consumer import (
     JobStatusConsumer,
     _act_on_workflow_status_change,
+    _delete_workflow_job,
     _get_workflow_engine_pod_logs,
     _update_commit_status,
 )
@@ -109,6 +112,7 @@ def test_update_commit_status(
         url = post_mock.call_args.args[0]
         assert "access_token=my-token" in url
         assert f"state={gitlab_status}" in url
+        assert post_mock.call_args.kwargs["timeout"] == 30
 
 
 def test_get_workflow_engine_pod_logs_preserves_newlines(sample_serial_workflow_in_db):
@@ -191,7 +195,7 @@ def test_status_change_deletes_the_job_despite_dask_errors(
         "reana_workflow_controller.consumer._delete_workflow_job"
     ) as delete_workflow_job:
         _act_on_workflow_status_change(workflow, RunStatus.failed)
-    delete_workflow_job.assert_called_once_with(workflow)
+    delete_workflow_job.assert_called_once_with(workflow.id_)
 
 
 @pytest.mark.parametrize(
@@ -511,3 +515,136 @@ def test_status_change_is_not_acted_on_when_it_cannot_be_stored(
         consume_queue(consumer, limit=1)
     assert _stored_workflow(workflow.id_).status == "running"
     act_on_workflow_status_change.assert_not_called()
+
+
+def _gitlab_user_secrets(workflow):
+    """Return user secrets with a GitLab access token."""
+    return UserSecrets(
+        user_id=str(workflow.owner_id),
+        k8s_secret_name="k8s-secret",
+        secrets=[Secret(name="gitlab_access_token", type_="env", value="my-token")],
+    )
+
+
+@pytest.mark.parametrize("gitlab_error", [requests.ConnectionError, requests.Timeout])
+def test_final_status_is_acted_on_despite_gitlab_errors(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    caplog,
+    gitlab_error,
+):
+    """Delete the job before reporting to GitLab, and log no GitLab address."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    workflow.git_repo = "foo/bar"
+    workflow.git_ref = "abc123"
+    session.commit()
+    calls = Mock()
+
+    def post(url, **kwargs):
+        calls.post()
+        # Requests repeats the address of a failed request in its message.
+        raise gitlab_error(f"Request to {url} failed")
+
+    consumer = _publish_status(
+        in_memory_queue_connection, workflow, RunStatus.failed, logs="message logs"
+    )
+    with caplog.at_level(logging.DEBUG), patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ), patch(
+        "reana_workflow_controller.consumer._delete_workflow_job",
+        side_effect=lambda workflow_id: calls.delete_job(),
+    ), patch(
+        "reana_commons.k8s.secrets.UserSecretsStore.fetch",
+        return_value=_gitlab_user_secrets(workflow),
+    ), patch(
+        "reana_workflow_controller.consumer.requests.post", side_effect=post
+    ):
+        consume_queue(consumer, limit=1)
+
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "failed"
+    assert logs == "message logs\nengine logs\n"
+    assert [call[0] for call in calls.mock_calls] == ["delete_job", "post"]
+    assert "Could not update the GitLab commit status" in caplog.text
+    assert "my-token" not in caplog.text
+
+
+def test_status_change_is_acted_on_despite_a_failed_dask_transaction(
+    session, sample_serial_workflow_in_db
+):
+    """Keep the session usable after the Dask clean-up fails in the database."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.failed
+    workflow.git_repo = "foo/bar"
+    workflow.git_ref = "abc123"
+    session.commit()
+
+    def delete_dask_cluster(workflow_id, owner_id):
+        session.execute(text("SELECT 1 / 0"))
+
+    def update_commit_status(workflow, status):
+        # Read the workflow again, which needs a usable session.
+        assert workflow.git_repo == "foo/bar"
+
+    with patch(
+        "reana_workflow_controller.consumer.requires_dask", return_value=True
+    ), patch(
+        "reana_workflow_controller.consumer.delete_dask_cluster",
+        side_effect=delete_dask_cluster,
+    ), patch(
+        "reana_workflow_controller.consumer._delete_workflow_job"
+    ) as delete_workflow_job, patch(
+        "reana_workflow_controller.consumer._update_commit_status",
+        side_effect=update_commit_status,
+    ) as update_commit_status_mock:
+        _act_on_workflow_status_change(workflow, RunStatus.failed)
+    delete_workflow_job.assert_called_once_with(workflow.id_)
+    update_commit_status_mock.assert_called_once_with(workflow, RunStatus.failed)
+    assert session.query(Workflow).filter_by(id_=workflow.id_).one().status == (
+        RunStatus.failed
+    )
+
+
+def test_workflow_job_deletion_is_bounded(sample_serial_workflow_in_db):
+    """Bound the request that deletes the workflow job."""
+    with patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client"
+    ) as batch_api_client:
+        _delete_workflow_job(sample_serial_workflow_in_db.id_)
+    call = batch_api_client.delete_namespaced_job.call_args
+    assert call.kwargs["_request_timeout"] == (10, 60)
+
+
+def test_status_change_deletes_the_job_without_reading_the_workflow(
+    session, sample_serial_workflow_in_db
+):
+    """Delete the workflow job even when the workflow cannot be read."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.stopped
+    workflow_id = workflow.id_
+    session.commit()
+    with patch.object(
+        session(), "execute", side_effect=SQLAlchemyError("The database is down.")
+    ) as execute, patch(
+        "reana_workflow_controller.consumer._delete_workflow_job"
+    ) as delete_workflow_job:
+        _act_on_workflow_status_change(workflow, RunStatus.stopped)
+    assert execute.called
+    delete_workflow_job.assert_called_once_with(workflow_id)
+    assert not session().in_transaction()
+
+
+def test_status_change_leaves_no_transaction_open(
+    session, sample_serial_workflow_in_db
+):
+    """End the transaction that acting on a status change starts."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.finished
+    session.commit()
+    with patch("reana_workflow_controller.consumer._delete_workflow_job"):
+        _act_on_workflow_status_change(workflow, RunStatus.finished)
+    assert not session().in_transaction()

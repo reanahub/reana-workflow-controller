@@ -18,6 +18,7 @@ from zipfile import ZipFile
 import fs
 import mock
 import pytest
+import requests
 from flask import url_for
 from reana_commons.config import WORKFLOW_RUNTIME_USER_GID, WORKFLOW_RUNTIME_USER_UID
 from reana_commons.k8s.secrets import Secret, UserSecrets
@@ -1383,6 +1384,37 @@ def test_stop_workflow(
             )
             if should_update_logs:
                 assert workflow_engine_logs in sample_serial_workflow_in_db.logs
+
+
+def test_stop_workflow_despite_gitlab_errors(
+    app, user0, sample_serial_workflow_in_db, session
+):
+    """Stop a workflow launched from GitLab while GitLab cannot be reached."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    workflow.git_repo = "foo/bar"
+    workflow.git_ref = "abc123"
+    session.commit()
+    with app.test_client() as client, mock.patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client"
+    ) as batch_api_mock, mock.patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="engine logs",
+    ), mock.patch(
+        "reana_workflow_controller.consumer._update_commit_status",
+        side_effect=requests.ConnectionError("GitLab cannot be reached"),
+    ):
+        res = client.put(
+            url_for(
+                "statuses.set_workflow_status",
+                workflow_id_or_name=workflow.name,
+            ),
+            query_string={"user": user0.id_, "status": "stop"},
+        )
+    assert res.status_code == 200
+    assert res.json["status"] == "stopped"
+    assert workflow.status == RunStatus.stopped
+    batch_api_mock.delete_namespaced_job.assert_called_once()
 
 
 def test_set_workflow_status_unauthorized(
