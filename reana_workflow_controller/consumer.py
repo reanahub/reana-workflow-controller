@@ -95,7 +95,7 @@ class JobStatusConsumer(BaseConsumer):
             )
             if workflow and workflow.status in ALIVE_STATUSES:
                 next_status = body_dict.get("status")
-                if next_status:
+                if next_status is not None:
                     next_status = RunStatus(next_status)
                     logging.info(
                         f" [x] Received workflow_uuid: {workflow_uuid} status: {next_status}"

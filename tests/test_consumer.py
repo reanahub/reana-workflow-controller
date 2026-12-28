@@ -798,6 +798,31 @@ def test_status_change_deletes_the_job_without_reading_the_workflow(
     assert not session().in_transaction()
 
 
+def test_created_status_event_is_logged_by_name(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    caplog,
+):
+    """Log an event with the created status, whose value is zero, by name."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    consumer = _publish_status(in_memory_queue_connection, workflow, RunStatus.created)
+    with caplog.at_level(logging.INFO):
+        consume_queue(consumer, limit=1)
+    assert (
+        f"Received workflow_uuid: {workflow.id_} status: RunStatus.created"
+        in caplog.text
+    )
+    assert (
+        f"Cannot transition workflow {workflow.id_} from status"
+        f" RunStatus.running to RunStatus.created." in caplog.text
+    )
+    assert _stored_workflow(workflow.id_).status == "running"
+
+
 @pytest.mark.parametrize(
     "stored_status, published_status",
     [
