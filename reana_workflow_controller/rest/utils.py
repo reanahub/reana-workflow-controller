@@ -80,7 +80,10 @@ from reana_workflow_controller.config import (
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
     WORKSPACE_DOWNLOAD_MAX_FILES,
 )
-from reana_workflow_controller.consumer import _update_workflow_status
+from reana_workflow_controller.consumer import (
+    _act_on_workflow_status_change,
+    _update_workflow_status,
+)
 from reana_workflow_controller.errors import (
     REANAExternalCallError,
     REANAWorkflowControllerError,
@@ -172,12 +175,18 @@ def start_workflow(workflow, parameters):
 
 def stop_workflow(workflow):
     """Stop a given workflow."""
-    if workflow.can_transition_to(RunStatus.stopped):
-        _update_workflow_status(workflow, RunStatus.stopped, logs="")
-        Session.commit()
-    else:
-        message = ("Workflow {id_} is not running.").format(id_=workflow.id_)
+    message = ("Workflow {id_} is not running.").format(id_=workflow.id_)
+    if not workflow.can_transition_to(RunStatus.stopped):
         raise REANAWorkflowControllerError(message)
+    try:
+        status_changed = _update_workflow_status(workflow, RunStatus.stopped, logs="")
+    except REANAWorkflowControllerError:
+        # The workflow ended while its engine logs were fetched.
+        Session.rollback()
+        raise REANAWorkflowControllerError(message)
+    Session.commit()
+    if status_changed:
+        _act_on_workflow_status_change(workflow, RunStatus.stopped)
 
 
 def get_workflow_name(workflow):

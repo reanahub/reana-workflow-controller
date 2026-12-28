@@ -8,30 +8,40 @@
 
 """REANA Workflow Controller consumer tests."""
 
+from datetime import datetime, timedelta
+
 import pytest
+from flask import current_app
 from kubernetes.client.rest import ApiException
 from mock import Mock, patch
 from reana_commons.config import MQ_DEFAULT_QUEUES
 from reana_commons.consumer import BaseConsumer
 from reana_commons.publisher import WorkflowStatusPublisher
 from reana_commons.k8s.secrets import UserSecrets, Secret
-from reana_db.models import RunStatus
+from reana_db.models import RunStatus, Workflow
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import SQLAlchemyError
+from urllib3.exceptions import ReadTimeoutError
 
 from reana_workflow_controller.consumer import (
     JobStatusConsumer,
+    _act_on_workflow_status_change,
     _get_workflow_engine_pod_logs,
     _update_commit_status,
-    _update_workflow_status,
 )
+from reana_workflow_controller.errors import REANAWorkflowControllerError
+from reana_workflow_controller.rest.utils import stop_workflow
 
 
 def test_workflow_finish_and_kubernetes_not_available(
     in_memory_queue_connection,
+    session,
     sample_serial_workflow_in_db,
     consume_queue,
 ):
     """Test workflow finish with a Kubernetes connection troubles."""
     sample_serial_workflow_in_db.status = RunStatus.running
+    session.commit()
     next_status = RunStatus.failed
     job_status_consumer = JobStatusConsumer(connection=in_memory_queue_connection)
     workflow_status_publisher = WorkflowStatusPublisher(
@@ -42,15 +52,21 @@ def test_workflow_finish_and_kubernetes_not_available(
         next_status.value,
     )
     k8s_corev1_api_client_mock = Mock()
-    k8s_corev1_api_client_mock.delete_namespaced_job = Mock(
+    k8s_corev1_api_client_mock.list_namespaced_pod.return_value = Mock(items=[])
+    k8s_batchv1_api_client_mock = Mock()
+    k8s_batchv1_api_client_mock.delete_namespaced_job = Mock(
         side_effect=ApiException(reason="Could not delete job.", status=404)
     )
     with patch(
         "reana_workflow_controller.consumer.current_k8s_corev1_api_client",
         k8s_corev1_api_client_mock,
+    ), patch(
+        "reana_workflow_controller.consumer.current_k8s_batchv1_api_client",
+        k8s_batchv1_api_client_mock,
     ):
         consume_queue(job_status_consumer, limit=1)
     assert sample_serial_workflow_in_db.status == next_status
+    k8s_batchv1_api_client_mock.delete_namespaced_job.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -129,6 +145,12 @@ def test_get_workflow_engine_pod_logs_preserves_newlines(sample_serial_workflow_
         assert k8s_corev1_api_client_mock.read_namespaced_pod_log.called
         for call in k8s_corev1_api_client_mock.read_namespaced_pod_log.call_args_list:
             assert call.kwargs.get("_preload_content") is False
+        # Bound both requests, so that the final status is stored in time.
+        for call in (
+            k8s_corev1_api_client_mock.list_namespaced_pod.call_args,
+            k8s_corev1_api_client_mock.read_namespaced_pod_log.call_args,
+        ):
+            assert call.kwargs.get("_request_timeout") == (10, 60)
 
 
 def test_update_commit_status_without_token(session, sample_serial_workflow_in_db):
@@ -153,12 +175,12 @@ def test_update_commit_status_without_token(session, sample_serial_workflow_in_d
         post_mock.assert_not_called()
 
 
-def test_update_workflow_status_deletes_the_job_despite_dask_errors(
+def test_status_change_deletes_the_job_despite_dask_errors(
     session, sample_serial_workflow_in_db
 ):
     """Delete the workflow job even when its Dask resources cannot be deleted."""
     workflow = sample_serial_workflow_in_db
-    workflow.status = RunStatus.running
+    workflow.status = RunStatus.failed
     session.commit()
     with patch(
         "reana_workflow_controller.consumer.requires_dask", return_value=True
@@ -166,12 +188,9 @@ def test_update_workflow_status_deletes_the_job_despite_dask_errors(
         "reana_workflow_controller.consumer.delete_dask_cluster",
         side_effect=RuntimeError("Errors occurred during resource deletion"),
     ), patch(
-        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
-        return_value="",
-    ), patch(
         "reana_workflow_controller.consumer._delete_workflow_job"
     ) as delete_workflow_job:
-        _update_workflow_status(workflow, RunStatus.failed, "")
+        _act_on_workflow_status_change(workflow, RunStatus.failed)
     delete_workflow_job.assert_called_once_with(workflow)
 
 
@@ -185,12 +204,14 @@ def test_update_workflow_status_deletes_the_job_despite_dask_errors(
 )
 def test_workflow_failure_with_string_or_cache_message(
     in_memory_queue_connection,
+    session,
     sample_serial_workflow_in_db,
     consume_queue,
     message,
 ):
     """Apply status events whose message is a string or holds no usable progress."""
     sample_serial_workflow_in_db.status = RunStatus.running
+    session.commit()
     job_status_consumer = JobStatusConsumer(connection=in_memory_queue_connection)
     workflow_status_publisher = WorkflowStatusPublisher(
         connection=in_memory_queue_connection, queue=job_status_consumer.queue
@@ -209,3 +230,284 @@ def test_workflow_failure_with_string_or_cache_message(
         consume_queue(job_status_consumer, limit=1)
     assert sample_serial_workflow_in_db.status == RunStatus.failed
     update_run_progress.assert_not_called()
+
+
+def _stored_workflow(workflow_id):
+    """Return the stored status, logs and progress of a workflow.
+
+    Read them through a connection of its own, so as to see only what the
+    consumer committed.
+    """
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT status, logs, job_progress, run_finished_at"
+                    " FROM __reana.workflow WHERE id_ = :id"
+                ),
+                {"id": str(workflow_id)},
+            ).one()
+    finally:
+        engine.dispose()
+
+
+def _store_status(workflow_id, status):
+    """Store a workflow status through a connection of its own."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE __reana.workflow SET status = :status WHERE id_ = :id"),
+                {"status": status.name, "id": str(workflow_id)},
+            )
+    finally:
+        engine.dispose()
+
+
+def _publish_status(connection, workflow, status, **kwargs):
+    """Publish a status event of a workflow and return its consumer."""
+    consumer = JobStatusConsumer(connection=connection)
+    WorkflowStatusPublisher(
+        connection=connection, queue=consumer.queue
+    ).publish_workflow_status(str(workflow.id_), status.value, **kwargs)
+    return consumer
+
+
+_FINISHED_PROGRESS = {
+    "progress": {
+        "total": {"total": 1, "job_ids": []},
+        "finished": {"total": 1, "job_ids": ["job1"]},
+    }
+}
+
+
+def test_final_status_is_stored_with_the_engine_logs(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Store the final status, both logs and the progress in one commit."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    stored_during_fetch = []
+
+    def get_engine_logs(workflow):
+        stored_during_fetch.append(_stored_workflow(workflow.id_))
+        return "engine logs"
+
+    consumer = _publish_status(
+        in_memory_queue_connection,
+        workflow,
+        RunStatus.finished,
+        logs="message logs",
+        message=_FINISHED_PROGRESS,
+    )
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        side_effect=get_engine_logs,
+    ), patch("reana_workflow_controller.consumer._delete_workflow_job"):
+        consume_queue(consumer, limit=1)
+
+    status, logs, job_progress, _ = stored_during_fetch[0]
+    assert status == "running"
+    assert not logs
+    assert not job_progress
+    status, logs, job_progress, _ = _stored_workflow(workflow.id_)
+    assert status == "finished"
+    assert logs == "message logs\nengine logs\n"
+    assert job_progress["finished"] == {"total": 1, "job_ids": ["job1"]}
+
+
+def test_final_status_keeps_the_time_when_the_workflow_ended(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Record the end of a workflow before its engine logs are fetched."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    ended_at = datetime.now() - timedelta(hours=1)
+    consumer = _publish_status(in_memory_queue_connection, workflow, RunStatus.failed)
+    with patch("reana_workflow_controller.consumer.datetime") as datetime_mock, patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch("reana_workflow_controller.consumer._delete_workflow_job"):
+        datetime_mock.now.return_value = ended_at
+        consume_queue(consumer, limit=1)
+    assert _stored_workflow(workflow.id_).run_finished_at == ended_at
+
+
+def test_final_status_of_a_workflow_stopped_meanwhile_is_dropped(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Keep a status stored while the engine logs were fetched."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+
+    def get_engine_logs(workflow):
+        _store_status(workflow.id_, RunStatus.stopped)
+        return "engine logs"
+
+    consumer = _publish_status(
+        in_memory_queue_connection, workflow, RunStatus.finished, logs="message logs"
+    )
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        side_effect=get_engine_logs,
+    ), patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        consume_queue(consumer, limit=1)
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "stopped"
+    assert not logs
+    act_on_workflow_status_change.assert_not_called()
+
+
+def test_stop_of_a_workflow_finished_meanwhile_is_refused(
+    session, sample_serial_workflow_in_db
+):
+    """Refuse to stop a workflow that ended while its engine logs were fetched."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+
+    def get_engine_logs(workflow):
+        _store_status(workflow.id_, RunStatus.finished)
+        return "engine logs"
+
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        side_effect=get_engine_logs,
+    ), patch(
+        "reana_workflow_controller.rest.utils._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        with pytest.raises(REANAWorkflowControllerError, match="is not running"):
+            stop_workflow(workflow)
+    assert _stored_workflow(workflow.id_).status == "finished"
+    act_on_workflow_status_change.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "get_engine_logs",
+    [
+        Mock(return_value="engine\x00 logs"),
+        Mock(side_effect=ReadTimeoutError(None, "/api/v1/pods", "Read timed out.")),
+    ],
+    ids=["nul-characters", "kubernetes-timeout"],
+)
+def test_final_status_is_stored_whatever_the_engine_logs(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    get_engine_logs,
+):
+    """Store the final status despite engine logs that cannot be stored as such."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    consumer = _publish_status(
+        in_memory_queue_connection, workflow, RunStatus.failed, logs="message\x00 logs"
+    )
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        get_engine_logs,
+    ), patch("reana_workflow_controller.consumer._delete_workflow_job"):
+        consume_queue(consumer, limit=1)
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "failed"
+    if get_engine_logs.side_effect:
+        assert logs == "message logs\nWorkflow engine logs could not be retrieved.\n"
+    else:
+        assert logs == "message logs\nengine logs\n"
+
+
+@pytest.mark.parametrize(
+    "progress",
+    [
+        {"failed": {"total": 1}},
+        {"failed": {"total": 1, "job_ids": "job1"}},
+        {"total": 2},
+        {"total": {"total": 2}},
+        {"total": {"job_ids": []}},
+        {"total": {"total": True, "job_ids": []}},
+        {"total": {"total": 1, "job_ids": [1]}},
+        {"failed": {"job_ids": [123]}},
+    ],
+)
+def test_final_status_is_stored_despite_an_unreadable_progress(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    progress,
+):
+    """Store the final status and ignore a progress that cannot be read."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    _, _, previous_progress, _ = _stored_workflow(workflow.id_)
+    consumer = _publish_status(
+        in_memory_queue_connection,
+        workflow,
+        RunStatus.failed,
+        message={"progress": progress},
+    )
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch("reana_workflow_controller.consumer._delete_workflow_job"):
+        consume_queue(consumer, limit=1)
+    status, _, job_progress, _ = _stored_workflow(workflow.id_)
+    assert status == "failed"
+    assert job_progress == previous_progress
+
+
+def test_repeated_status_updates_the_progress_only(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Update the progress of a running workflow without acting on its status."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    consumer = _publish_status(
+        in_memory_queue_connection,
+        workflow,
+        RunStatus.running,
+        message=_FINISHED_PROGRESS,
+    )
+    with patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        consume_queue(consumer, limit=1)
+    status, _, job_progress, _ = _stored_workflow(workflow.id_)
+    assert status == "running"
+    assert job_progress["finished"] == {"total": 1, "job_ids": ["job1"]}
+    act_on_workflow_status_change.assert_not_called()
+
+
+def test_status_change_is_not_acted_on_when_it_cannot_be_stored(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Leave the job and the commit status alone when the commit fails."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    commit = session.commit
+
+    def commit_unless_status_changes():
+        if inspect(workflow).attrs.status.history.has_changes():
+            raise SQLAlchemyError("The database is not available.")
+        commit()
+
+    consumer = _publish_status(in_memory_queue_connection, workflow, RunStatus.failed)
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch.object(session, "commit", side_effect=commit_unless_status_changes), patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        consume_queue(consumer, limit=1)
+    assert _stored_workflow(workflow.id_).status == "running"
+    act_on_workflow_status_change.assert_not_called()

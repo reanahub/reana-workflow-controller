@@ -874,6 +874,25 @@ Further warnings are counted, and the reason why a comparison stops is always
 kept. The default is 256 KiB.
 """
 
+KUBERNETES_REQUEST_CONNECT_TIMEOUT = _get_positive_int_env_variable(
+    "REANA_KUBERNETES_REQUEST_CONNECT_TIMEOUT", 10
+)
+"""Seconds to wait for the Kubernetes API to accept a connection.
+
+It applies to each attempt of the requests that fetch the engine logs of a
+finishing workflow. The default is 10 seconds.
+"""
+
+KUBERNETES_REQUEST_READ_TIMEOUT = _get_positive_int_env_variable(
+    "REANA_KUBERNETES_REQUEST_READ_TIMEOUT", 60
+)
+"""Seconds to wait for the Kubernetes API to send data.
+
+It applies to each attempt of the requests that fetch the engine logs of a
+finishing workflow, so that its final status is stored even when the
+Kubernetes API stops replying. The default is 60 seconds.
+"""
+
 REANA_RUNTIME_FS_GROUP_CHANGE_POLICY = _parse_runtime_fs_group_change_policy(
     os.getenv("REANA_RUNTIME_FS_GROUP_CHANGE_POLICY")
 )

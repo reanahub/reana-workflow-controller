@@ -10,6 +10,7 @@
 
 from __future__ import absolute_import
 
+import copy
 import json
 import logging
 import uuid
@@ -32,6 +33,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from reana_workflow_controller.config import (
     ALIVE_STATUSES,
+    KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+    KUBERNETES_REQUEST_READ_TIMEOUT,
     PROGRESS_STATUSES,
     REANA_GITLAB_URL,
     REANA_URL,
@@ -99,17 +102,21 @@ class JobStatusConsumer(BaseConsumer):
 
                 if workflow.can_transition_to(next_status):
                     logs = body_dict.get("logs") or ""
-                    _update_workflow_status(workflow, next_status, logs)
+                    status_changed = _update_workflow_status(
+                        workflow, next_status, logs
+                    )
                     if "message" in body_dict and body_dict.get("message"):
                         msg = body_dict["message"]
                         # Some workflow engines describe failures in a string.
                         if isinstance(msg, dict) and isinstance(
                             msg.get("progress"), dict
                         ):
-                            _update_run_progress(workflow_uuid, msg)
+                            _update_run_progress(workflow, msg)
                         # Job caching is disabled, so cache information in
                         # status events is ignored.
                     Session.commit()
+                    if status_changed:
+                        _act_on_workflow_status_change(workflow, next_status)
                 else:
                     logging.error(
                         f"Cannot transition workflow {workflow.id_}"
@@ -126,6 +133,9 @@ class JobStatusConsumer(BaseConsumer):
                     f"Event for workflow {workflow_uuid} that doesn't exist in DB received:\n"
                     f"{body}\nIgnoring..."
                 )
+        except REANAWorkflowControllerError as e:
+            Session.rollback()
+            logging.error(str(e))
         except SQLAlchemyError as sae:
             Session.rollback()
             logging.error(
@@ -140,43 +150,87 @@ class JobStatusConsumer(BaseConsumer):
 
 
 def _update_workflow_status(workflow, status, logs):
-    """Update workflow status in DB."""
-    if workflow.status != status:
-        Workflow.update_workflow_status(Session, workflow.id_, status, logs, None)
-        if workflow.git_ref:
-            _update_commit_status(workflow, status)
+    """Prepare a workflow status change, with its logs, for the next commit.
 
-        if status not in ALIVE_STATUSES:
-            workflow.run_finished_at = datetime.now()
-            workflow.logs = workflow.logs or ""
+    For a final status, add the engine logs, so that they are stored together
+    with the status. Commit the session, then call
+    ``_act_on_workflow_status_change`` when the status changed.
 
-            try:
-                workflow_engine_logs = _get_workflow_engine_pod_logs(workflow)
-                workflow.logs += workflow_engine_logs + "\n"
-            except ApiException as e:
-                logging.exception(
-                    f"Could not fetch workflow engine pod logs for workflow {workflow.id_}. "
-                    f"Error: {e}"
-                )
-                workflow.logs += "Workflow engine logs could not be retrieved.\n"
+    :return: Whether the status of the workflow changed.
+    :raises REANAWorkflowControllerError: The workflow cannot take the status
+        any more, as its status changed while the engine logs were fetched.
+    """
+    if workflow.status == status:
+        return False
 
-            if requires_dask(workflow):
-                # Clean up the workflow job even if Dask resources remain.
-                try:
-                    delete_dask_cluster(workflow.id_, workflow.owner_id)
-                except Exception:
-                    logging.exception(
-                        f"Could not clean up Dask resources for workflow {workflow.id_}."
-                    )
+    terminated_at = None
+    engine_logs = ""
+    if status not in ALIVE_STATUSES:
+        # Change the workflow only once the engine logs are fetched, so that
+        # the status listener of reana-db commits nothing in the meantime.
+        terminated_at = datetime.now()
+        engine_logs = _fetch_workflow_engine_logs(workflow)
+        Session.refresh(workflow)
+        if workflow.status == status or not workflow.can_transition_to(status):
+            raise REANAWorkflowControllerError(
+                f"Cannot transition workflow {workflow.id_}"
+                f" from status {workflow.status} to {status}."
+            )
 
-            if RunStatus.should_cleanup_job(status):
-                try:
-                    _delete_workflow_job(workflow)
-                except ApiException as e:
-                    logging.error(
-                        f"Could not clean up workflow job for workflow {workflow.id_}. "
-                        f"Error: {e}"
-                    )
+    workflow.status = status
+    if logs:
+        workflow.logs = (workflow.logs or "") + _without_nul(logs) + "\n"
+    if terminated_at:
+        # Keep the time when the workflow ended, rather than the time when its
+        # engine logs were fetched.
+        workflow.run_finished_at = terminated_at
+        if status == RunStatus.stopped:
+            workflow.run_stopped_at = terminated_at
+        workflow.logs = (workflow.logs or "") + engine_logs
+    return True
+
+
+def _act_on_workflow_status_change(workflow, status):
+    """Update the commit status and clean up after a committed status change."""
+    if workflow.git_ref:
+        _update_commit_status(workflow, status)
+
+    if status in ALIVE_STATUSES:
+        return
+
+    if requires_dask(workflow):
+        # Clean up the workflow job even if Dask resources remain.
+        try:
+            delete_dask_cluster(workflow.id_, workflow.owner_id)
+        except Exception:
+            logging.exception(
+                f"Could not clean up Dask resources for workflow {workflow.id_}."
+            )
+
+    if RunStatus.should_cleanup_job(status):
+        try:
+            _delete_workflow_job(workflow)
+        except ApiException as e:
+            logging.error(
+                f"Could not clean up workflow job for workflow {workflow.id_}. "
+                f"Error: {e}"
+            )
+
+
+def _without_nul(logs):
+    """Remove the NUL characters that PostgreSQL cannot store in text."""
+    return logs.replace("\x00", "")
+
+
+def _fetch_workflow_engine_logs(workflow):
+    """Return the engine logs of a workflow, or a line saying they are missing."""
+    try:
+        return _without_nul(_get_workflow_engine_pod_logs(workflow)) + "\n"
+    except Exception:
+        logging.exception(
+            f"Could not fetch workflow engine pod logs for workflow {workflow.id_}."
+        )
+        return "Workflow engine logs could not be retrieved.\n"
 
 
 def _update_commit_status(workflow, status):
@@ -215,16 +269,36 @@ def _update_commit_status(workflow, status):
         )
 
 
-def _update_run_progress(workflow_uuid, msg):
-    """Register succeeded Jobs to DB."""
-    workflow = Session.query(Workflow).filter_by(id_=workflow_uuid).one_or_none()
+def _update_run_progress(workflow, msg):
+    """Register the progress of the jobs of a workflow.
+
+    Ignore a progress that cannot be read, so that the status of the workflow
+    is stored all the same.
+    """
+    try:
+        job_progress = _get_run_progress(workflow, msg)
+    except Exception:
+        logging.exception(f"Ignoring unreadable progress of workflow {workflow.id_}.")
+        return
+    workflow.job_progress = job_progress
+    flag_modified(workflow, "job_progress")
+    Session.add(workflow)
+
+
+def _get_run_progress(workflow, msg):
+    """Return the progress of the jobs of a workflow updated with a message."""
     cached_jobs = None
-    job_progress = workflow.job_progress
+    job_progress = copy.deepcopy(workflow.job_progress or {})
     if "cached" in msg["progress"]:
         cached_jobs = msg["progress"]["cached"]  # noqa: F841
     for status, _ in PROGRESS_STATUSES:
         if status in msg["progress"]:
-            previous_status = workflow.job_progress.get(status)
+            entry = msg["progress"][status]
+            if not _is_job_id_list(entry):
+                raise ValueError(f"The {status} progress has no list of job IDs.")
+            if status == "total" and type(entry.get("total")) is not int:
+                raise ValueError("The total progress has no number of jobs.")
+            previous_status = job_progress.get(status)
             previous_total = 0
             if previous_status:
                 previous_total = previous_status.get("total") or 0
@@ -244,9 +318,18 @@ def _update_run_progress(workflow_uuid, msg):
                     "total": len(new_job_ids),
                     "job_ids": list(new_job_ids),
                 }
-    workflow.job_progress = job_progress
-    flag_modified(workflow, "job_progress")
-    Session.add(workflow)
+    return job_progress
+
+
+def _is_job_id_list(entry):
+    """Check that a progress entry lists job IDs, possibly with empty ones."""
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("job_ids"), list)
+        and all(
+            job_id is None or isinstance(job_id, str) for job_id in entry["job_ids"]
+        )
+    )
 
 
 def _delete_workflow_job(workflow: Workflow) -> None:
@@ -262,6 +345,7 @@ def _get_workflow_engine_pod_logs(workflow: Workflow) -> str:
     pods = current_k8s_corev1_api_client.list_namespaced_pod(
         namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
         label_selector=f"reana-run-batch-workflow-uuid={str(workflow.id_)}",
+        _request_timeout=_kubernetes_request_timeout(),
     )
     for pod in pods.items:
         if str(workflow.id_) in pod.metadata.name:
@@ -274,8 +358,14 @@ def _get_workflow_engine_pod_logs(workflow: Workflow) -> str:
                 name=pod.metadata.name,
                 container="workflow-engine",
                 _preload_content=False,
+                _request_timeout=_kubernetes_request_timeout(),
             )
             return pod_log_response.data.decode("utf-8", errors="replace")
     # There might not be any pod returned by `list_namespaced_pod`, for example
     # when a workflow fails to be scheduled
     return ""
+
+
+def _kubernetes_request_timeout():
+    """Return the connect and read timeouts of Kubernetes requests."""
+    return (KUBERNETES_REQUEST_CONNECT_TIMEOUT, KUBERNETES_REQUEST_READ_TIMEOUT)
