@@ -148,6 +148,10 @@ class JobStatusConsumer(BaseConsumer):
             logging.error(
                 f"Unexpected error while processing workflow: {e}", exc_info=True
             )
+        finally:
+            # End the transaction of an ignored event, so that the consumer
+            # holds no database connection while it waits for the next one.
+            Session.rollback()
 
 
 def _update_workflow_status(workflow, status, logs, delete_job=False):

@@ -10,6 +10,8 @@
 
 import logging
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import requests
@@ -793,6 +795,35 @@ def test_status_change_deletes_the_job_without_reading_the_workflow(
         _act_on_workflow_status_change(workflow, RunStatus.stopped)
     assert execute.called
     delete_workflow_job.assert_called_once_with(workflow_id)
+    assert not session().in_transaction()
+
+
+@pytest.mark.parametrize(
+    "stored_status, published_status",
+    [
+        (RunStatus.finished, RunStatus.running),
+        (RunStatus.running, RunStatus.created),
+        (None, RunStatus.running),
+    ],
+    ids=["finished-workflow", "impossible-transition", "unknown-workflow"],
+)
+def test_ignored_status_leaves_no_transaction_open(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    stored_status,
+    published_status,
+):
+    """End the transaction that reading the workflow of an event starts."""
+    workflow = sample_serial_workflow_in_db
+    if stored_status:
+        workflow.status = stored_status
+        session.commit()
+    else:
+        workflow = SimpleNamespace(id_=uuid4())
+    consumer = _publish_status(in_memory_queue_connection, workflow, published_status)
+    consume_queue(consumer, limit=1)
     assert not session().in_transaction()
 
 
