@@ -601,13 +601,14 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                     rucio=self.requires_rucio(),
                 ).create_dask_resources()
 
+            # Create the shared PVC needed for CVMFS repos before the job, so
+            # that a failed start leaves no job running.
+            if self.retrieve_required_cvmfs_repos():
+                create_cvmfs_persistent_volume_claim()
+
             current_k8s_batchv1_api_client.create_namespaced_job(
                 namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE, body=job
             )
-
-            # Create PVC needed for CVMFS repos
-            if self.retrieve_required_cvmfs_repos():
-                create_cvmfs_persistent_volume_claim()
 
         except ApiException as e:
             msg = "Workflow engine/job controller pod " "creation failed {}".format(e)

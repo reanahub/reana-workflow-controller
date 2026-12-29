@@ -54,8 +54,11 @@ from reana_db.models import (
     RunStatus,
     Workflow,
     WorkflowResource,
+    WorkflowStatusTransitionError,
 )
 from reana_db.utils import (
+    change_workflow_status,
+    lock_workflow,
     store_workflow_disk_quota,
     update_users_disk_quota,
     get_default_quota_resource,
@@ -82,8 +85,10 @@ from reana_workflow_controller.config import (
 )
 from reana_workflow_controller.consumer import (
     _act_on_workflow_status_change,
+    _delete_workflow_job,
     _update_workflow_status,
 )
+from reana_workflow_controller.dask import delete_dask_cluster, requires_dask
 from reana_workflow_controller.errors import (
     REANAExternalCallError,
     REANAWorkflowControllerError,
@@ -115,63 +120,129 @@ def is_htcondor_file_transfer_path(path: Union[str, os.PathLike]) -> bool:
     )
 
 
-def start_workflow(workflow, parameters):
-    """Start a workflow."""
+START_STATUSES = [RunStatus.created, RunStatus.queued]
+"""Statuses from which a workflow can be started."""
 
-    def _start_workflow_db(workflow, parameters):
-        workflow.status = RunStatus.pending
-        workflow.input_parameters = parameters.get("input_parameters", {})
-        workflow.operational_options = parameters.get("operational_options", {})
-        current_db_sessions.add(workflow)
-        current_db_sessions.commit()
+RESTART_STATUSES = [
+    RunStatus.failed,
+    RunStatus.finished,
+    RunStatus.queued,
+    RunStatus.pending,
+]
+"""Statuses from which a workflow can be restarted."""
+
+
+def start_workflow(workflow, parameters):
+    """Start a workflow.
+
+    Create the Kubernetes resources of the workflow, then lock the workflow and
+    mark it as pending, together with its parameters, if its status is still
+    the one it was started from. Keep the resources of a restarted workflow
+    whose engine already reports running, and of a workflow that another start
+    already runs. Otherwise remove them and refuse the start.
+
+    :raises REANAWorkflowStatusError: The workflow was deleted.
+    :raises REANAWorkflowControllerError: The workflow cannot be started from
+        its status.
+    :raises REANAExternalCallError: The database or Kubernetes failed.
+    """
+    restart = bool(parameters.get("restart"))
+    allowed_from = RESTART_STATUSES if restart else START_STATUSES
+    if workflow.status not in allowed_from:
+        raise _start_error(workflow)
+
+    # Keep what the compensation needs, as the workflow expires on rollback.
+    workflow_id = workflow.id_
+    owner_id = workflow.owner_id
+    started_from = workflow.status
+    uses_dask = requires_dask(workflow)
+    kwrm = KubernetesWorkflowRunManager(workflow)
+    try:
+        kwrm.start_batch_workflow_run(
+            overwrite_input_params=parameters.get("input_parameters"),
+            overwrite_operational_options=parameters.get("operational_options"),
+        )
+    except SQLAlchemyError as e:
+        message = "Database connection failed, please retry."
+        logging.error(
+            f"Error while creating {workflow_id}: {message}\n{e}", exc_info=True
+        )
+        raise REANAExternalCallError(message)
+    except ApiException as e:
+        # Leave alone the resources that may exist already, such as the job of
+        # a pending workflow.
+        message = "Kubernetes connection failed, please retry."
+        logging.error(
+            f"Error while creating {workflow_id}: {message}\n{e}", exc_info=True
+        )
+        raise REANAExternalCallError(message)
 
     current_db_sessions = Session.object_session(workflow)
-    kwrm = KubernetesWorkflowRunManager(workflow)
+    running = False
+    try:
+        workflow = lock_workflow(workflow)
+        # The engine of a restarted workflow may report running before the
+        # workflow is locked here.
+        running = restart and workflow.status == RunStatus.running
+        if not running:
+            change_workflow_status(
+                workflow, RunStatus.pending, allowed_from=[started_from]
+            )
+        workflow.input_parameters = parameters.get("input_parameters", {})
+        workflow.operational_options = parameters.get("operational_options", {})
+        current_db_sessions.commit()
+    except WorkflowStatusTransitionError:
+        error = _start_error(workflow)
+        running = workflow.status == RunStatus.running
+        current_db_sessions.rollback()
+        if not running:
+            _remove_started_workflow_run(workflow_id, owner_id, uses_dask)
+        raise error
+    except SQLAlchemyError as e:
+        current_db_sessions.rollback()
+        message = "Database connection failed, please retry."
+        logging.error(
+            f"Error while creating {workflow_id}: {message}\n{e}", exc_info=True
+        )
+        if not running:
+            _remove_started_workflow_run(workflow_id, owner_id, uses_dask)
+        raise REANAExternalCallError(message)
 
-    failure_message = (
+
+def _start_error(workflow):
+    """Return the error for a workflow that cannot be started from its status."""
+    message = (
         "Workflow {id_} could not be started because it {verb} " "already {status}."
     ).format(
         id_=workflow.id_,
         verb=get_workflow_status_change_verb(workflow.status.name),
         status=str(workflow.status.name),
     )
+    if workflow.status == RunStatus.deleted:
+        return REANAWorkflowStatusError(message)
+    return REANAWorkflowControllerError(message)
 
-    if parameters.get("restart"):
-        if workflow.status not in [
-            RunStatus.failed,
-            RunStatus.finished,
-            RunStatus.queued,
-            RunStatus.pending,
-        ]:
-            raise REANAWorkflowControllerError(failure_message)
-    elif workflow.status not in [RunStatus.created, RunStatus.queued]:
-        if workflow.status == RunStatus.deleted:
-            raise REANAWorkflowStatusError(failure_message)
-        raise REANAWorkflowControllerError(failure_message)
 
+def _remove_started_workflow_run(workflow_id, owner_id, uses_dask):
+    """Remove the Kubernetes resources created by a start that failed.
+
+    Remove the job and the Dask resources independently, logging their errors,
+    so that the error of the start is the one reported.
+    """
+    logging.error(
+        f"Stopping Kubernetes jobs associated with workflow {workflow_id} ..."
+    )
     try:
-        kwrm.start_batch_workflow_run(
-            overwrite_input_params=parameters.get("input_parameters"),
-            overwrite_operational_options=parameters.get("operational_options"),
-        )
-        _start_workflow_db(workflow, parameters)
-    except SQLAlchemyError as e:
-        message = "Database connection failed, please retry."
-        logging.error(
-            f"Error while creating {workflow.id_}: {message}\n{e}", exc_info=True
-        )
-        # Rollback Kubernetes job creation
-        kwrm.stop_batch_workflow_run()
-        logging.error(
-            f"Stopping Kubernetes jobs associated with workflow " f"{workflow.id_} ..."
-        )
-        raise REANAExternalCallError(message)
-    except ApiException as e:
-        message = "Kubernetes connection failed, please retry."
-        logging.error(
-            f"Error while creating {workflow.id_}: {message}\n{e}", exc_info=True
-        )
-        raise REANAExternalCallError(message)
+        _delete_workflow_job(workflow_id)
+    except Exception:
+        logging.exception(f"Could not delete the job of workflow {workflow_id}.")
+    if uses_dask:
+        try:
+            delete_dask_cluster(workflow_id, owner_id)
+        except Exception:
+            logging.exception(
+                f"Could not delete the Dask resources of workflow {workflow_id}."
+            )
 
 
 def stop_workflow(workflow):

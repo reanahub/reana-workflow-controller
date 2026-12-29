@@ -14,7 +14,7 @@ import os
 import stat
 import subprocess
 import uuid
-from contextlib import nullcontext as does_not_raise
+from contextlib import contextmanager, nullcontext as does_not_raise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ContextManager
@@ -22,6 +22,8 @@ from zipfile import ZipFile
 
 import mock
 import pytest
+from flask import current_app
+from kubernetes.client.rest import ApiException
 from reana_commons import workspace as reana_workspace
 from reana_commons.errors import REANAWorkspaceError
 from reana_db.database import Session
@@ -33,12 +35,21 @@ from reana_db.models import (
     RunStatus,
     Workflow,
 )
+from reana_db.testing import force_workflow_status
 from reana_db.utils import (
     get_disk_usage_or_zero,
     store_workflow_disk_quota,
     update_users_disk_quota,
 )
-from reana_workflow_controller.errors import REANAWorkflowControllerError
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
+from urllib3.exceptions import ReadTimeoutError
+
+from reana_workflow_controller.errors import (
+    REANAExternalCallError,
+    REANAWorkflowControllerError,
+    REANAWorkflowStatusError,
+)
 from reana_workflow_controller.config import compose_reana_url
 from reana_workflow_controller.rest import utils as utils_module
 from reana_workflow_controller.rest.utils import (
@@ -53,6 +64,7 @@ from reana_workflow_controller.rest.utils import (
     list_files_recursive_wildcard,
     mv_files,
     remove_files_recursive_wildcard,
+    start_workflow,
     WorkspaceDiff,
 )
 from werkzeug.exceptions import NotFound
@@ -1652,3 +1664,237 @@ def test_specification_diff_shows_start_parameters_without_inputs_section():
         "inputs": ["@@ -1 +1 @@", "-{}", "+{'parameters': {'nevents': 200000}}"],
         "workflow": [],
     }
+
+
+def _stored_workflow_start(workflow_id):
+    """Return the stored status and input parameters of a workflow.
+
+    Read them through a connection of its own, so as to see only what was
+    committed.
+    """
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT status, input_parameters FROM __reana.workflow"
+                    " WHERE id_ = :id"
+                ),
+                {"id": str(workflow_id)},
+            ).one()
+    finally:
+        engine.dispose()
+
+
+def _store_workflow_status(workflow_id, status):
+    """Store a workflow status through a connection of its own."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE __reana.workflow SET status = :status WHERE id_ = :id"),
+                {"status": status.name, "id": str(workflow_id)},
+            )
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def _mocked_start_resources(provision=None):
+    """Mock the Kubernetes resources of a start.
+
+    :param provision: Optional side effect of creating the resources.
+    :return: The mocked run manager, job deletion and Dask cluster deletion.
+    """
+    kwrm = mock.Mock()
+    kwrm.start_batch_workflow_run.side_effect = provision
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.KubernetesWorkflowRunManager",
+        return_value=kwrm,
+    ), mock.patch(
+        "reana_workflow_controller.rest.utils.requires_dask", return_value=True
+    ), mock.patch(
+        "reana_workflow_controller.rest.utils._delete_workflow_job"
+    ) as delete_job, mock.patch(
+        "reana_workflow_controller.rest.utils.delete_dask_cluster"
+    ) as delete_dask_cluster:
+        try:
+            yield SimpleNamespace(
+                kwrm=kwrm,
+                delete_job=delete_job,
+                delete_dask_cluster=delete_dask_cluster,
+            )
+        finally:
+            Session.rollback()
+
+
+def _set_status(workflow, status):
+    """Store a workflow status for a test."""
+    force_workflow_status(workflow, status)
+    Session.commit()
+
+
+def _store_meanwhile(workflow_id, status):
+    """Return a provisioning side effect storing a status meanwhile."""
+    return lambda **kwargs: _store_workflow_status(workflow_id, status)
+
+
+@pytest.mark.parametrize(
+    "status, restart",
+    [
+        (RunStatus.created, False),
+        (RunStatus.queued, False),
+        (RunStatus.failed, True),
+        (RunStatus.finished, True),
+        (RunStatus.queued, True),
+        (RunStatus.pending, True),
+    ],
+)
+def test_start_marks_the_workflow_pending(
+    session, sample_serial_workflow_in_db, status, restart
+):
+    """Store the pending status of a started workflow with its parameters."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, status)
+    with _mocked_start_resources() as resources:
+        start_workflow(workflow, {"restart": restart, "input_parameters": {"x": 1}})
+    stored_status, input_parameters = _stored_workflow_start(workflow.id_)
+    assert stored_status == "pending"
+    assert input_parameters == {"x": 1}
+    resources.delete_job.assert_not_called()
+    resources.delete_dask_cluster.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status, restart, status_meanwhile, error",
+    [
+        (RunStatus.queued, False, RunStatus.deleted, REANAWorkflowStatusError),
+        (RunStatus.pending, True, RunStatus.finished, REANAWorkflowControllerError),
+        (RunStatus.queued, True, RunStatus.failed, REANAWorkflowControllerError),
+    ],
+)
+def test_start_of_a_workflow_changed_meanwhile_is_refused(
+    session, sample_serial_workflow_in_db, status, restart, status_meanwhile, error
+):
+    """Keep a status stored meanwhile and remove the resources of the start."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, status)
+    workflow_id, owner_id = workflow.id_, workflow.owner_id
+    with _mocked_start_resources(
+        _store_meanwhile(workflow_id, status_meanwhile)
+    ) as resources:
+        with pytest.raises(error, match=f"already {status_meanwhile.name}"):
+            start_workflow(workflow, {"restart": restart})
+    assert _stored_workflow_start(workflow_id).status == status_meanwhile.name
+    resources.delete_job.assert_called_once_with(workflow_id)
+    resources.delete_dask_cluster.assert_called_once_with(workflow_id, owner_id)
+
+
+def test_start_of_a_workflow_run_by_another_start_keeps_it_running(
+    session, sample_serial_workflow_in_db
+):
+    """Refuse a second start of a running workflow, keeping its resources."""
+    workflow = sample_serial_workflow_in_db
+    workflow.input_parameters = {"x": 1}
+    _set_status(workflow, RunStatus.queued)
+    workflow_id = workflow.id_
+    with _mocked_start_resources(
+        _store_meanwhile(workflow_id, RunStatus.running)
+    ) as resources:
+        with pytest.raises(REANAWorkflowControllerError, match="already running"):
+            start_workflow(workflow, {"input_parameters": {"x": 2}})
+    assert _stored_workflow_start(workflow_id) == ("running", {"x": 1})
+    resources.delete_job.assert_not_called()
+    resources.delete_dask_cluster.assert_not_called()
+
+
+def test_start_leaves_existing_resources_alone_when_kubernetes_fails(
+    session, sample_serial_workflow_in_db
+):
+    """Keep the job of a pending workflow when creating another one fails."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+
+    def provision(**kwargs):
+        raise ApiException(status=409, reason="AlreadyExists")
+
+    with _mocked_start_resources(provision) as resources:
+        with pytest.raises(REANAExternalCallError, match="Kubernetes"):
+            start_workflow(workflow, {"restart": True})
+    assert _stored_workflow_start(workflow.id_).status == "pending"
+    resources.delete_job.assert_not_called()
+    resources.delete_dask_cluster.assert_not_called()
+
+
+def _failing_session():
+    """Return a database session whose commits fail."""
+    failing_session = mock.Mock()
+    failing_session.commit.side_effect = SQLAlchemyError("The database is down.")
+    return mock.patch(
+        "reana_workflow_controller.rest.utils.Session.object_session",
+        return_value=failing_session,
+    )
+
+
+def test_start_removes_its_resources_when_the_status_cannot_be_stored(
+    session, sample_serial_workflow_in_db
+):
+    """Remove the job and the Dask resources when the commit fails."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.queued)
+    workflow_id, owner_id = workflow.id_, workflow.owner_id
+    with _mocked_start_resources() as resources, _failing_session():
+        with pytest.raises(REANAExternalCallError, match="Database"):
+            start_workflow(workflow, {})
+    assert _stored_workflow_start(workflow_id).status == "queued"
+    resources.delete_job.assert_called_once_with(workflow_id)
+    resources.delete_dask_cluster.assert_called_once_with(workflow_id, owner_id)
+
+
+def test_start_removes_the_dask_resources_despite_a_job_deletion_error(
+    session, sample_serial_workflow_in_db
+):
+    """Remove the Dask resources and report the start error if the job stays."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.queued)
+    workflow_id, owner_id = workflow.id_, workflow.owner_id
+    with _mocked_start_resources(
+        _store_meanwhile(workflow_id, RunStatus.deleted)
+    ) as resources:
+        resources.delete_job.side_effect = ReadTimeoutError(None, None, "Timed out.")
+        with pytest.raises(REANAWorkflowStatusError, match="already deleted"):
+            start_workflow(workflow, {})
+    resources.delete_dask_cluster.assert_called_once_with(workflow_id, owner_id)
+
+
+def test_restart_that_started_running_meanwhile_keeps_its_job(
+    session, sample_serial_workflow_in_db
+):
+    """Keep the job of a restarted workflow whose engine reported running."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    workflow_id = workflow.id_
+    with _mocked_start_resources(
+        _store_meanwhile(workflow_id, RunStatus.running)
+    ) as resources:
+        start_workflow(workflow, {"restart": True, "input_parameters": {"x": 1}})
+    assert _stored_workflow_start(workflow_id) == ("running", {"x": 1})
+    resources.delete_job.assert_not_called()
+    resources.delete_dask_cluster.assert_not_called()
+
+
+def test_restart_running_meanwhile_keeps_its_job_when_the_commit_fails(
+    session, sample_serial_workflow_in_db
+):
+    """Keep the job of a running restart when its parameters cannot be stored."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    workflow_id = workflow.id_
+    with _mocked_start_resources(
+        _store_meanwhile(workflow_id, RunStatus.running)
+    ) as resources, _failing_session():
+        with pytest.raises(REANAExternalCallError, match="Database"):
+            start_workflow(workflow, {"restart": True})
+    assert _stored_workflow_start(workflow_id).status == "running"
+    resources.delete_job.assert_not_called()
+    resources.delete_dask_cluster.assert_not_called()

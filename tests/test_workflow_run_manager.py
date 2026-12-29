@@ -160,6 +160,29 @@ def test_stop_workflow_backend_only_kubernetes(
         )
 
 
+def test_failed_start_leaves_no_job_running(sample_serial_workflow_in_db):
+    """Create the job only once the other resources of a workflow exist."""
+    workflow = sample_serial_workflow_in_db
+    with patch(
+        "reana_workflow_controller.workflow_run_manager."
+        "current_k8s_batchv1_api_client"
+    ) as api_client, patch.object(
+        KubernetesWorkflowRunManager, "_create_job_spec", return_value=Mock()
+    ), patch.object(
+        KubernetesWorkflowRunManager,
+        "retrieve_required_cvmfs_repos",
+        return_value=["atlas.cern.ch"],
+    ), patch(
+        "reana_workflow_controller.workflow_run_manager."
+        "create_cvmfs_persistent_volume_claim",
+        side_effect=ApiException(status=403, reason="Forbidden"),
+    ):
+        kwrm = KubernetesWorkflowRunManager(workflow)
+        with pytest.raises(ApiException):
+            kwrm.start_batch_workflow_run()
+    api_client.create_namespaced_job.assert_not_called()
+
+
 def test_interactive_session_closure(sample_serial_workflow_in_db, session):
     """Test closure of an interactive sessions."""
     mocked_k8s_client = Mock()
