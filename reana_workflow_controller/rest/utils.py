@@ -91,11 +91,13 @@ from reana_workflow_controller.consumer import (
 from reana_workflow_controller.dask import delete_dask_cluster, requires_dask
 from reana_workflow_controller.errors import (
     REANAExternalCallError,
+    REANAWorkflowBusyError,
     REANAWorkflowControllerError,
     REANAWorkflowDeletionError,
     REANAWorkflowStatusError,
     REANAWorkflowStopError,
 )
+from reana_workflow_controller.workflow_locks import workflow_operation_locks
 from reana_workflow_controller.workflow_run_manager import KubernetesWorkflowRunManager
 
 WORKSPACE_FILE_LISTING_FILTER_HINT = (
@@ -135,17 +137,29 @@ RESTART_STATUSES = [
 def start_workflow(workflow, parameters):
     """Start a workflow.
 
-    Create the Kubernetes resources of the workflow, then lock the workflow and
-    mark it as pending, together with its parameters, if its status is still
-    the one it was started from. Keep the resources of a restarted workflow
-    whose engine already reports running, and of a workflow that another start
-    already runs. Otherwise remove them and refuse the start.
+    Hold the operation lock of the workflow, so that no deletion or other start
+    interleaves, and read the workflow again. Create its Kubernetes resources,
+    then lock the workflow and mark it as pending, together with its
+    parameters, if its status is still the one it was started from. Keep the
+    resources of a restarted workflow whose engine already reports running, and
+    of a workflow that another start already runs. Otherwise remove them and
+    refuse the start.
 
+    :raises REANAWorkflowBusyError: Another operation is modifying the workflow.
+    :raises REANAWorkflowLockUnavailableError: The operation lock cannot be
+        taken.
     :raises REANAWorkflowStatusError: The workflow was deleted.
     :raises REANAWorkflowControllerError: The workflow cannot be started from
         its status.
     :raises REANAExternalCallError: The database or Kubernetes failed.
     """
+    with workflow_operation_locks([workflow.id_]):
+        Session.object_session(workflow).refresh(workflow)
+        _start_locked_workflow(workflow, parameters)
+
+
+def _start_locked_workflow(workflow, parameters):
+    """Start a workflow whose operation lock is held."""
     restart = bool(parameters.get("restart"))
     allowed_from = RESTART_STATUSES if restart else START_STATUSES
     if workflow.status not in allowed_from:
@@ -416,10 +430,47 @@ def remove_workflow_jobs_from_cache(workflow):
 
 
 def delete_workflow(workflow, all_runs=False, workspace=False):
-    """Delete workflow."""
+    """Delete a workflow, or all runs of its name.
+
+    Hold the operation locks of the workflows to delete and of the workflows
+    sharing their workspaces, so that no start or interactive session opening
+    interleaves, and read the workflow again.
+
+    :raises REANAWorkflowBusyError: Another operation is modifying one of the
+        workflows.
+    """
     if "delete" in FORCE_GARBAGE_COLLECTION:
         gc.collect()
 
+    try:
+        with workflow_operation_locks(_deletion_lock_ids(workflow, all_runs)):
+            Session.object_session(workflow).refresh(workflow)
+            return _delete_locked_workflow(workflow, all_runs, workspace)
+    except REANAWorkflowBusyError:
+        raise REANAWorkflowBusyError(
+            f"Workflow {get_workflow_name(workflow)} is being modified. "
+            "Please try again."
+        )
+
+
+def _deletion_lock_ids(workflow, all_runs):
+    """Return the UUIDs of the workflows to delete and of their workspace sharers."""
+    selected = Session.query(Workflow.workspace_path)
+    if all_runs:
+        selected = selected.filter(
+            Workflow.name == workflow.name, Workflow.owner_id == workflow.owner_id
+        )
+    else:
+        selected = selected.filter(Workflow.id_ == workflow.id_)
+    workspace_paths = {path for (path,) in selected}
+    sharers = Session.query(Workflow.id_).filter(
+        Workflow.workspace_path.in_(workspace_paths)
+    )
+    return {workflow.id_} | {workflow_id for (workflow_id,) in sharers}
+
+
+def _delete_locked_workflow(workflow, all_runs, workspace):
+    """Delete a workflow whose operation locks are held."""
     if workflow.status in [
         RunStatus.created,
         RunStatus.finished,

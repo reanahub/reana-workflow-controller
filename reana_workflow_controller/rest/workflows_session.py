@@ -13,11 +13,21 @@ from flask import Blueprint, jsonify, request
 from webargs import fields
 from webargs.flaskparser import use_kwargs
 
+from reana_db.database import Session
 from reana_db.utils import _get_workflow_with_uuid_or_name
 from reana_db.models import WorkflowSession, InteractiveSessionType, RunStatus
 
-from reana_workflow_controller.errors import ReservedEnvironmentVariableError
-from reana_workflow_controller.workflow_run_manager import KubernetesWorkflowRunManager
+from reana_workflow_controller.errors import (
+    REANAWorkflowBusyError,
+    REANAWorkflowLockUnavailableError,
+    REANAWorkflowStatusError,
+    ReservedEnvironmentVariableError,
+)
+from reana_workflow_controller.workflow_locks import workflow_operation_locks
+from reana_workflow_controller.workflow_run_manager import (
+    DELETED_WORKFLOW_SESSION_ERROR,
+    KubernetesWorkflowRunManager,
+)
 
 blueprint = Blueprint("workflows_session", __name__)
 
@@ -112,9 +122,28 @@ def open_interactive_session(
                 "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1
                             does not exist"
               }
+        409:
+          description: >-
+            Request failed. Another operation is modifying the workflow.
+          examples:
+            application/json:
+              {
+                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 is
+                            being modified. Please try again."
+              }
         500:
           description: >-
             Request failed. Internal controller error.
+        503:
+          description: >-
+            Request failed. The operations of the workflow are temporarily
+            unavailable.
+          examples:
+            application/json:
+              {
+                "message": "Workflow operations are temporarily unavailable.
+                            Please try again."
+              }
     """
     try:
         if interactive_session_type not in InteractiveSessionType.__members__:
@@ -126,18 +155,21 @@ def open_interactive_session(
 
         workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, user_uuid=user)
 
-        if workflow.sessions:
-            return jsonify({"message": "Interactive session is already open"}), 404
+        # Hold the operation lock of the workflow until the session is recorded
+        # or its Kubernetes objects are removed, so that no deletion interleaves.
+        with workflow_operation_locks([workflow.id_]):
+            Session.object_session(workflow).refresh(workflow)
+            if workflow.sessions:
+                return jsonify({"message": "Interactive session is already open"}), 404
 
-        if workflow.status == RunStatus.deleted:
-            error_msg = "Interactive session can't be opened from a deleted workflow"
-            return jsonify({"message": error_msg}), 404
+            if workflow.status == RunStatus.deleted:
+                return jsonify({"message": DELETED_WORKFLOW_SESSION_ERROR}), 404
 
-        kwrm = KubernetesWorkflowRunManager(workflow)
-        access_path = kwrm.start_interactive_session(
-            interactive_session_type,
-            image=kwargs.get("image"),
-        )
+            kwrm = KubernetesWorkflowRunManager(workflow)
+            access_path = kwrm.start_interactive_session(
+                interactive_session_type,
+                image=kwargs.get("image"),
+            )
         return jsonify({"path": str(access_path)}), 200
 
     except (KeyError, ValueError) as e:
@@ -145,6 +177,12 @@ def open_interactive_session(
         return jsonify({"message": str(e)}), status_code
     except ReservedEnvironmentVariableError as e:
         return jsonify({"message": str(e)}), 400
+    except REANAWorkflowBusyError as e:
+        return jsonify({"message": str(e)}), 409
+    except REANAWorkflowLockUnavailableError as e:
+        return jsonify({"message": str(e)}), 503
+    except REANAWorkflowStatusError as e:
+        return jsonify({"message": str(e)}), 404
     except Exception as e:
         return jsonify({"message": str(e)}), 500
 

@@ -21,7 +21,9 @@ from reana_db.utils import _get_workflow_with_uuid_or_name
 from reana_workflow_controller.config import REANA_OPENSEARCH_ENABLED
 from reana_workflow_controller.errors import (
     REANAExternalCallError,
+    REANAWorkflowBusyError,
     REANAWorkflowControllerError,
+    REANAWorkflowLockUnavailableError,
     REANAWorkflowStatusError,
 )
 from reana_workflow_controller.rest.utils import (
@@ -624,8 +626,9 @@ def set_workflow_status(
               }
         409:
           description: >-
-            Request failed. The workflow could not be started due to a
-            conflict.
+            Request failed. The workflow could not be started or deleted due
+            to a conflict, for example because another operation is modifying
+            it.
           examples:
             application/json:
               {
@@ -651,6 +654,18 @@ def set_workflow_status(
             application/json:
               {
                 "message": "Connection to database timed out, please retry."
+              }
+        503:
+          description: >-
+            Request failed. The workflow could not be started because another
+            operation is modifying it, or could not be started or deleted
+            because its operations are temporarily unavailable. The request
+            can be retried.
+          examples:
+            application/json:
+              {
+                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 is
+                            being modified. Please try again."
               }
     """
 
@@ -715,6 +730,11 @@ def set_workflow_status(
             ),
             404,
         )
+    except REANAWorkflowBusyError as e:
+        # The scheduler retries a start answered with 503.
+        return jsonify({"message": str(e)}), 503 if status == START else 409
+    except REANAWorkflowLockUnavailableError as e:
+        return jsonify({"message": str(e)}), 503
     except REANAWorkflowControllerError as e:
         return jsonify({"message": str(e)}), 409
     except REANAWorkflowStatusError as e:

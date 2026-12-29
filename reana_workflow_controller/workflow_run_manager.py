@@ -53,11 +53,19 @@ from reana_commons.utils import (
 )
 from reana_db.config import SQLALCHEMY_DATABASE_URI
 from reana_db.database import Session
-from reana_db.models import Job, JobStatus, InteractiveSession, InteractiveSessionType
+from reana_db.models import (
+    InteractiveSession,
+    InteractiveSessionType,
+    Job,
+    JobStatus,
+    RunStatus,
+)
+from reana_db.utils import lock_workflow
 
 from reana_workflow_controller.labels import runtime_labels
 from reana_workflow_controller.errors import (
     REANAInteractiveSessionError,
+    REANAWorkflowStatusError,
     ReservedEnvironmentVariableError,
 )
 
@@ -123,6 +131,11 @@ NSS_WRAPPER_MOUNT_PATH = "/var/run/nss_wrapper"
 NSS_WRAPPER_PASSWD_PATH = f"{NSS_WRAPPER_MOUNT_PATH}/passwd"
 NSS_WRAPPER_GROUP_PATH = f"{NSS_WRAPPER_MOUNT_PATH}/group"
 LOGGER = logging.getLogger(__name__)
+
+DELETED_WORKFLOW_SESSION_ERROR = (
+    "Interactive session can't be opened from a deleted workflow"
+)
+"""Error message of an interactive session opened from a deleted workflow."""
 
 
 def _restricted_security_context(uid: int, gid: int) -> client.V1SecurityContext:
@@ -662,6 +675,11 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                 kubernetes_objects, REANA_RUNTIME_KUBERNETES_NAMESPACE
             )
 
+            # Record the session only if the workflow was not deleted meanwhile,
+            # for example by reana-server after a failed request.
+            if lock_workflow(self.workflow).status == RunStatus.deleted:
+                raise REANAWorkflowStatusError(DELETED_WORKFLOW_SESSION_ERROR)
+
             # Save interactive session to the database
             int_session = InteractiveSession(
                 name=workflow_run_name,
@@ -689,10 +707,11 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
             raise REANAInteractiveSessionError(
                 "Connection to Kubernetes has failed:\n{}".format(api_exception)
             )
-        except ReservedEnvironmentVariableError:
-            # A user-input error (reserved secret name), not a server/infra
-            # fault -- re-raised as-is so the REST layer can still tell it
-            # apart from the generic wrapping below and map it to 4xx.
+        except (ReservedEnvironmentVariableError, REANAWorkflowStatusError):
+            # A user-input error (reserved secret name) or a deleted workflow,
+            # not a server/infra fault -- re-raised as-is so the REST layer can
+            # still tell it apart from the generic wrapping below and map it to
+            # 4xx.
             action_completed = False
             raise
         except Exception as e:
@@ -701,6 +720,9 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                 "Unkown error while starting interactive workflow run:\n{}".format(e)
             )
         finally:
+            # Release the lock of the workflow before calling Kubernetes.
+            if not action_completed:
+                Session.rollback()
             if not action_completed and kubernetes_objects:
                 try:
                     delete_k8s_objects_if_exist(

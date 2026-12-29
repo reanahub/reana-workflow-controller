@@ -1086,8 +1086,24 @@
               }
             }
           },
+          "409": {
+            "description": "Request failed. Another operation is modifying the workflow.",
+            "examples": {
+              "application/json": {
+                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 is being modified. Please try again."
+              }
+            }
+          },
           "500": {
             "description": "Request failed. Internal controller error."
+          },
+          "503": {
+            "description": "Request failed. The operations of the workflow are temporarily unavailable.",
+            "examples": {
+              "application/json": {
+                "message": "Workflow operations are temporarily unavailable. Please try again."
+              }
+            }
           }
         },
         "summary": "Start an interactive session inside the workflow workspace."
@@ -1712,7 +1728,7 @@
             }
           },
           "409": {
-            "description": "Request failed. The workflow could not be started due to a conflict.",
+            "description": "Request failed. The workflow could not be started or deleted due to a conflict, for example because another operation is modifying it.",
             "examples": {
               "application/json": {
                 "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 could not be started because it is already running."
@@ -1735,6 +1751,14 @@
             "examples": {
               "application/json": {
                 "message": "Connection to database timed out, please retry."
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed. The workflow could not be started because another operation is modifying it, or could not be started or deleted because its operations are temporarily unavailable. The request can be retried.",
+            "examples": {
+              "application/json": {
+                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 is being modified. Please try again."
               }
             }
           }

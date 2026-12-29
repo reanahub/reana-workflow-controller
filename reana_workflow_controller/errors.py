@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2018, 2019, 2020, 2021 CERN.
+# Copyright (C) 2018, 2019, 2020, 2021, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -49,3 +49,11 @@ class REANAWorkflowStatusError(Exception):
 
 class REANAWorkflowStopError(Exception):
     """Error when trying to stop a workflow."""
+
+
+class REANAWorkflowBusyError(Exception):
+    """Error when another operation is modifying the workflow."""
+
+
+class REANAWorkflowLockUnavailableError(Exception):
+    """Error when the operation locks of workflows cannot be taken."""
