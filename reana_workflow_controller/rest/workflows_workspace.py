@@ -149,9 +149,9 @@ def upload_file(workflow_id_or_name):
         ) as dst:
             FileStorage(request.stream).save(dst, buffer_size=32768)
 
-        # update user and workflow resource disk quota
-        store_workflow_disk_quota(workflow, bytes_to_sum=request.content_length)
-        update_users_disk_quota(workflow.owner, bytes_to_sum=request.content_length)
+        # Update the workflow and user disk usage together, so that a
+        # concurrent recalculation of the user usage counts the file once.
+        _update_disk_usage(workflow, workflow.owner, request.content_length)
         return (
             jsonify(
                 {"message": "{} has been successfully uploaded.".format(full_file_name)}
@@ -344,12 +344,12 @@ def delete_file(workflow_id_or_name, file_name):  # noqa
 
         workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, user_uuid)
         deleted = remove_files_recursive_wildcard(workflow.workspace_path, file_name)
-        # update user and workflow resource disk quota
+        # Update the workflow and user disk usage together, so that a
+        # concurrent recalculation of the user usage counts the files once.
         freed_up_bytes = sum(
             size.get("size", 0) for size in deleted["deleted"].values()
         )
-        store_workflow_disk_quota(workflow, bytes_to_sum=-freed_up_bytes)
-        update_users_disk_quota(user, bytes_to_sum=-freed_up_bytes)
+        _update_disk_usage(workflow, user, -freed_up_bytes)
         return jsonify(deleted), 200
 
     except ValueError:
@@ -642,3 +642,18 @@ def move_files(workflow_id_or_name):  # noqa
         return jsonify({"message": str(e)}), 501
     except Exception as e:
         return jsonify({"message": str(e)}), 500
+
+
+def _update_disk_usage(workflow, user, bytes_to_sum):
+    """Add a change of size to the disk usage of a workflow and of its owner.
+
+    Commit both together, or roll both back, so that the transaction holds no
+    row lock after a failure.
+    """
+    try:
+        store_workflow_disk_quota(workflow, bytes_to_sum=bytes_to_sum, commit=False)
+        update_users_disk_quota(user, bytes_to_sum=bytes_to_sum, commit=False)
+        Session.commit()
+    except Exception:
+        Session.rollback()
+        raise

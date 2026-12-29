@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import threading
 import uuid
 from zipfile import ZipFile
 
@@ -19,7 +20,7 @@ import fs
 import mock
 import pytest
 import requests
-from flask import url_for
+from flask import current_app, url_for
 from kubernetes.client.rest import ApiException
 from reana_commons.config import WORKFLOW_RUNTIME_USER_GID, WORKFLOW_RUNTIME_USER_UID
 from reana_commons.k8s.secrets import Secret, UserSecrets
@@ -46,7 +47,8 @@ from reana_workflow_controller.rest.utils import (
 )
 from reana_workflow_controller.rest.workflows_status import START, STOP
 from reana_workflow_controller.workflow_run_manager import WorkflowRunManager
-from sqlalchemy import event
+from reana_db.utils import store_workflow_disk_quota, update_users_disk_quota
+from sqlalchemy import create_engine, event, text
 from werkzeug.utils import secure_filename
 
 status_dict = {
@@ -1593,6 +1595,133 @@ def test_delete_file(app, user0, sample_serial_workflow_in_db):
         )
         assert res.status_code == 200
         assert not os.path.exists(abs_path_to_file)
+
+
+def _stored_disk_usage(workflow):
+    """Return the stored disk usage of a workflow and of its owner.
+
+    Read them through a connection of their own, so as to see only what was
+    committed.
+    """
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            workflow_usage = connection.execute(
+                text(
+                    "SELECT wr.quota_used FROM __reana.workflow_resource wr"
+                    " JOIN __reana.resource r ON r.id_ = wr.resource_id"
+                    " WHERE wr.workflow_id = :workflow AND r.type_ = 'disk'"
+                ),
+                {"workflow": str(workflow.id_)},
+            ).scalar()
+            user_usage = connection.execute(
+                text(
+                    "SELECT ur.quota_used FROM __reana.user_resource ur"
+                    " JOIN __reana.resource r ON r.id_ = ur.resource_id"
+                    " WHERE ur.user_id = :user AND r.type_ = 'disk'"
+                ),
+                {"user": str(workflow.owner_id)},
+            ).scalar()
+    finally:
+        engine.dispose()
+    return workflow_usage or 0, user_usage or 0
+
+
+def _upload(client, workflow, content):
+    """Upload a file to the workspace of a workflow."""
+    return client.post(
+        url_for("workspaces.upload_file", workflow_id_or_name=workflow.id_),
+        query_string={"user": workflow.owner_id, "file_name": "dataset.csv"},
+        content_type="application/octet-stream",
+        input_stream=io.BytesIO(content),
+    )
+
+
+def _delete(client, workflow):
+    """Delete a file from the workspace of a workflow."""
+    return client.delete(
+        url_for(
+            "workspaces.delete_file",
+            workflow_id_or_name=workflow.id_,
+            file_name="dataset.csv",
+        ),
+        query_string={"user": workflow.owner_id},
+    )
+
+
+_DISK_QUOTA_UPDATES = mock.patch(
+    "reana_db.utils.WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY", ["disk"]
+)
+"""Enable the disk usage updates, which tests skip by default."""
+
+
+@_DISK_QUOTA_UPDATES
+@pytest.mark.parametrize("change", [_upload, _delete])
+def test_workspace_disk_usage_updates_are_stored_together(
+    app, session, user0, sample_serial_workflow_in_db, change
+):
+    """Store the workflow and user disk usage of a file change together."""
+    workflow = sample_serial_workflow_in_db
+    create_workflow_workspace(workflow.workspace_path)
+    with open(os.path.join(workflow.workspace_path, "dataset.csv"), "wb") as f:
+        f.write(b"1,2,3,4")
+    store_workflow_disk_quota(workflow, disk_bytes=100, override_policy_checks=True)
+    stored = _stored_disk_usage(workflow)
+    with mock.patch(
+        "reana_workflow_controller.rest.workflows_workspace.update_users_disk_quota",
+        side_effect=RuntimeError("The user usage cannot be updated."),
+    ):
+        with app.test_client() as client:
+            arguments = (b"5,6,7,8",) if change is _upload else ()
+            res = change(client, workflow, *arguments)
+    assert res.status_code == 500
+    assert _stored_disk_usage(workflow) == stored
+
+
+@_DISK_QUOTA_UPDATES
+def test_upload_is_counted_once_despite_a_user_usage_recalculation(
+    app, session, user0, sample_serial_workflow_in_db
+):
+    """Count an uploaded file once when the user usage is recalculated meanwhile."""
+    workflow = sample_serial_workflow_in_db
+    create_workflow_workspace(workflow.workspace_path)
+    # Start from a stored usage, to which the upload adds its size.
+    store_workflow_disk_quota(workflow, disk_bytes=0, override_policy_checks=True)
+    user_id = workflow.owner_id
+    content = b"1,2,3,4\n5,6,7,8"
+
+    recalculated_first = []
+
+    def recalculate():
+        # Run in a session of its own, as a concurrent request would.
+        from reana_db.models import User
+
+        try:
+            user = Session.query(User).filter(User.id_ == user_id).one()
+            update_users_disk_quota(user=user, override_policy_checks=True)
+        finally:
+            Session.remove()
+
+    def recalculate_then_update(*args, **kwargs):
+        thread = threading.Thread(target=recalculate)
+        thread.start()
+        thread.join(10)
+        recalculated_first.append(not thread.is_alive())
+        return update_users_disk_quota(*args, **kwargs)
+
+    with mock.patch(
+        "reana_workflow_controller.rest.workflows_workspace.update_users_disk_quota",
+        side_effect=recalculate_then_update,
+    ), mock.patch(
+        "threading.excepthook",
+        side_effect=lambda args: recalculated_first.append(False),
+    ):
+        with app.test_client() as client:
+            res = _upload(client, workflow, content)
+    assert res.status_code == 200
+    # The recalculation ended, without errors, before the user usage update.
+    assert recalculated_first == [True]
+    assert _stored_disk_usage(workflow) == (len(content), len(content))
 
 
 def test_owner_can_delete_htcondor_file_transfer_cache(
