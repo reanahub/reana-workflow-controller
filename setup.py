@@ -93,7 +93,7 @@ setup(
             "consume-job-queue = reana_workflow_controller." "cli:consume_job_queue",
         ]
     },
-    python_requires=">=3.8",
+    python_requires=">=3.12",
     extras_require=extras_require,
     install_requires=install_requires,
     classifiers=[
