@@ -9,6 +9,8 @@
 """REANA Workflow Controller consumer tests."""
 
 import logging
+import threading
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -24,7 +26,8 @@ from reana_commons.publisher import WorkflowStatusPublisher
 from reana_commons.k8s.secrets import UserSecrets, Secret
 from reana_db.database import Session
 from reana_db.models import RunStatus, Workflow
-from sqlalchemy import create_engine, inspect, text
+from reana_db.utils import change_workflow_status, lock_workflow
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from urllib3.exceptions import ReadTimeoutError
 
@@ -381,6 +384,148 @@ def test_final_status_of_a_workflow_stopped_meanwhile_is_dropped(
     act_on_workflow_status_change.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "stored_status, message",
+    [
+        (RunStatus.pending, {}),
+        (RunStatus.running, {"message": _FINISHED_PROGRESS}),
+    ],
+)
+def test_status_of_a_workflow_deleted_meanwhile_is_dropped(
+    in_memory_queue_connection,
+    session,
+    sample_serial_workflow_in_db,
+    consume_queue,
+    stored_status,
+    message,
+):
+    """Keep a workflow deleted after its status event was read."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = stored_status
+    session.commit()
+
+    def delete_and_lock(workflow):
+        _store_status(workflow.id_, RunStatus.deleted)
+        return lock_workflow(workflow)
+
+    consumer = _publish_status(
+        in_memory_queue_connection,
+        workflow,
+        RunStatus.running,
+        logs="message logs",
+        **message,
+    )
+    with patch(
+        "reana_workflow_controller.consumer.lock_workflow",
+        side_effect=delete_and_lock,
+    ), patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        consume_queue(consumer, limit=1)
+    status, logs, job_progress, _ = _stored_workflow(workflow.id_)
+    assert status == "deleted"
+    assert not logs
+    assert not job_progress
+    act_on_workflow_status_change.assert_not_called()
+
+
+def test_final_status_waits_for_a_concurrent_status_change(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Wait for a concurrent status change to end before changing the status."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    workflow_id = str(workflow.id_)
+    database_uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    locked = threading.Event()
+    logs_fetched = threading.Event()
+
+    def stop_while_locked():
+        engine = create_engine(database_uri)
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "SELECT id_ FROM __reana.workflow"
+                        " WHERE id_ = :id FOR NO KEY UPDATE"
+                    ),
+                    {"id": workflow_id},
+                )
+                locked.set()
+                # Let the consumer reach the lock after its unlocked reads.
+                logs_fetched.wait(10)
+                time.sleep(0.3)
+                connection.execute(
+                    text(
+                        "UPDATE __reana.workflow SET status = 'stopped'"
+                        " WHERE id_ = :id"
+                    ),
+                    {"id": workflow_id},
+                )
+        finally:
+            engine.dispose()
+
+    def get_engine_logs(workflow):
+        logs_fetched.set()
+        return "engine logs"
+
+    thread = threading.Thread(target=stop_while_locked)
+    thread.start()
+    assert locked.wait(10)
+    consumer = _publish_status(in_memory_queue_connection, workflow, RunStatus.finished)
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        side_effect=get_engine_logs,
+    ), patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ) as act_on_workflow_status_change:
+        consume_queue(consumer, limit=1)
+    thread.join(10)
+    status, logs, _, _ = _stored_workflow(workflow.id_)
+    assert status == "stopped"
+    assert not logs
+    act_on_workflow_status_change.assert_not_called()
+
+
+def test_final_status_measures_the_workspace_before_locking(
+    in_memory_queue_connection, session, sample_serial_workflow_in_db, consume_queue
+):
+    """Measure the workspace before locking, and pass the result on."""
+    workflow = sample_serial_workflow_in_db
+    workflow.status = RunStatus.running
+    session.commit()
+    calls = []
+
+    def measure(workflow):
+        calls.append("measure")
+        return 1234
+
+    def lock(workflow):
+        calls.append("lock")
+        return lock_workflow(workflow)
+
+    consumer = _publish_status(in_memory_queue_connection, workflow, RunStatus.finished)
+    with patch(
+        "reana_workflow_controller.consumer._get_workflow_engine_pod_logs",
+        return_value="",
+    ), patch(
+        "reana_workflow_controller.consumer.measure_termination_disk_usage",
+        side_effect=measure,
+    ), patch(
+        "reana_workflow_controller.consumer.lock_workflow", side_effect=lock
+    ), patch(
+        "reana_workflow_controller.consumer.change_workflow_status",
+        wraps=change_workflow_status,
+    ) as change, patch(
+        "reana_workflow_controller.consumer._act_on_workflow_status_change"
+    ):
+        consume_queue(consumer, limit=1)
+    assert calls == ["measure", "lock"]
+    assert change.call_args.kwargs["disk_bytes"] == 1234
+    assert _stored_workflow(workflow.id_).status == "finished"
+
+
 def test_stop_of_a_workflow_finished_meanwhile_is_refused(
     session, sample_serial_workflow_in_db
 ):
@@ -668,7 +813,8 @@ def test_status_change_is_not_acted_on_when_it_cannot_be_stored(
     commit = session.commit
 
     def commit_unless_status_changes():
-        if inspect(workflow).attrs.status.history.has_changes():
+        # The status change is flushed into the transaction before the commit.
+        if workflow.status == RunStatus.failed:
             raise SQLAlchemyError("The database is not available.")
         commit()
 

@@ -26,7 +26,12 @@ from reana_commons.k8s.api_client import (
 from reana_commons.k8s.secrets import UserSecretsStore
 from reana_commons.utils import build_unique_component_name
 from reana_db.database import Session
-from reana_db.models import Workflow, RunStatus
+from reana_db.models import Workflow, RunStatus, WorkflowStatusTransitionError
+from reana_db.utils import (
+    change_workflow_status,
+    lock_workflow,
+    measure_termination_disk_usage,
+)
 from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.attributes import flag_modified
@@ -159,46 +164,54 @@ class JobStatusConsumer(BaseConsumer):
 
 
 def _update_workflow_status(workflow, status, logs, delete_job=False):
-    """Prepare a workflow status change, with its logs, for the next commit.
+    """Change a workflow status, with its logs, in the current transaction.
 
-    For a final status, add the engine logs, so that they are stored together
-    with the status. Commit the session, then call
-    ``_act_on_workflow_status_change`` when the status changed.
+    Lock the workflow and change its status through reana-db, so that the
+    status, its time, its logs and its quota updates are committed together,
+    and so that concurrent changes of the workflow wait for each other. For a
+    final status, fetch the engine logs and measure the workspace before
+    locking the workflow, as both may take a while. The workflow stays locked
+    until the transaction ends, so that the caller can add further changes,
+    such as the progress, before committing the session. Call
+    ``_act_on_workflow_status_change`` after the commit when the status
+    changed.
 
+    :param workflow: Workflow to change. It is reloaded when locked.
     :param delete_job: Whether to delete the workflow job of a final status
         before changing the workflow, so that a failed deletion changes
         nothing.
     :return: Whether the status of the workflow changed.
     :raises REANAWorkflowControllerError: The workflow cannot take the status
-        any more, as its status changed while the engine logs were fetched or
-        the job was deleted.
+        any more, as its status changed in the meantime.
     """
-    if workflow.status == status:
-        return False
-
     terminated_at = None
     engine_logs = ""
-    if status not in ALIVE_STATUSES:
-        # Change the workflow only once the engine logs are fetched, so that
-        # the status listener of reana-db commits nothing in the meantime.
-        terminated_at = datetime.now()
-        engine_logs = _fetch_workflow_engine_logs(workflow)
-        _check_status_change(workflow, status)
-        if delete_job:
-            _delete_workflow_job(workflow.id_)
-            _check_status_change(workflow, status)
-
-    workflow.status = status
-    if logs:
-        workflow.logs = (workflow.logs or "") + _without_nul(logs) + "\n"
-    if terminated_at:
+    disk_bytes = None
+    if status not in ALIVE_STATUSES and workflow.status != status:
         # Keep the time when the workflow ended, rather than the time when its
         # engine logs were fetched.
-        workflow.run_finished_at = terminated_at
-        if status == RunStatus.stopped:
-            workflow.run_stopped_at = terminated_at
+        terminated_at = datetime.now()
+        engine_logs = _fetch_workflow_engine_logs(workflow)
+        disk_bytes = measure_termination_disk_usage(workflow)
+        if delete_job:
+            # Check again before deleting the job, which cannot be undone.
+            _check_status_change(workflow, status)
+            _delete_workflow_job(workflow.id_)
+
+    workflow = lock_workflow(workflow)
+    if workflow.status not in ALIVE_STATUSES:
+        raise _status_change_error(workflow, status)
+    try:
+        status_changed = change_workflow_status(
+            workflow, status, terminated_at=terminated_at, disk_bytes=disk_bytes
+        )
+    except WorkflowStatusTransitionError:
+        raise _status_change_error(workflow, status)
+    if status_changed:
+        if logs:
+            workflow.logs = (workflow.logs or "") + _without_nul(logs) + "\n"
         workflow.logs = (workflow.logs or "") + engine_logs
-    return True
+    return status_changed
 
 
 def _check_status_change(workflow, status):
@@ -208,10 +221,15 @@ def _check_status_change(workflow, status):
     """
     Session.refresh(workflow)
     if workflow.status == status or not workflow.can_transition_to(status):
-        raise REANAWorkflowControllerError(
-            f"Cannot transition workflow {workflow.id_}"
-            f" from status {workflow.status} to {status}."
-        )
+        raise _status_change_error(workflow, status)
+
+
+def _status_change_error(workflow, status):
+    """Return the error for a status that a workflow cannot take."""
+    return REANAWorkflowControllerError(
+        f"Cannot transition workflow {workflow.id_}"
+        f" from status {workflow.status} to {status}."
+    )
 
 
 def _act_on_workflow_status_change(workflow, status, delete_job=True):
