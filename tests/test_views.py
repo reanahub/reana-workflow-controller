@@ -2420,6 +2420,29 @@ def test_delete_workflow(app, session, user0, sample_yadage_workflow_in_db, stat
         assert sample_yadage_workflow_in_db.status == RunStatus.deleted
 
 
+def test_deletion_of_a_running_workflow_answers_409(
+    app, session, user0, sample_yadage_workflow_in_db
+):
+    """Refuse to delete a running workflow as a conflict, changing nothing."""
+    workflow = sample_yadage_workflow_in_db
+    workflow.status = RunStatus.running
+    session.add(workflow)
+    session.commit()
+    os.makedirs(workflow.workspace_path, exist_ok=True)
+    with app.test_client() as client:
+        res = client.put(
+            url_for("statuses.set_workflow_status", workflow_id_or_name=workflow.id_),
+            query_string={"user": user0.id_, "status": "deleted"},
+            content_type="application/json",
+            data=json.dumps({"workspace": True}),
+        )
+    assert res.status_code == 409
+    assert "currently running" in res.json["message"]
+    session.refresh(workflow)
+    assert workflow.status == RunStatus.running
+    assert os.path.exists(workflow.workspace_path)
+
+
 def test_delete_all_workflow_runs(app, session, user0, yadage_workflow_with_name):
     """Test deletion of all runs of a given workflow."""
     # add 5 workflows in the database with the same name

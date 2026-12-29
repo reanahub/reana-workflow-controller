@@ -18,7 +18,6 @@ import os
 import pprint
 import stat
 import subprocess
-import traceback
 import time
 import unicodedata
 import zipfile
@@ -49,19 +48,17 @@ from reana_db.database import Session
 from reana_db.models import (
     Job,
     JobCache,
-    ResourceType,
     ResourceUnit,
     RunStatus,
     Workflow,
-    WorkflowResource,
     WorkflowStatusTransitionError,
 )
 from reana_db.utils import (
     change_workflow_status,
     lock_workflow,
+    lock_workflows,
     store_workflow_disk_quota,
     update_users_disk_quota,
-    get_default_quota_resource,
 )
 from sqlalchemy.exc import SQLAlchemyError
 from webargs import fields, validate
@@ -430,26 +427,36 @@ def remove_workflow_jobs_from_cache(workflow):
 
 
 def delete_workflow(workflow, all_runs=False, workspace=False):
-    """Delete a workflow, or all runs of its name.
+    """Delete a workflow, or all runs of its name except the running ones.
 
     Hold the operation locks of the workflows to delete and of the workflows
     sharing their workspaces, so that no start or interactive session opening
-    interleaves, and read the workflow again.
+    interleaves. Mark the workflows deleted first, then clean up after them,
+    removing a workspace only once every workflow sharing it is deleted.
+    Deleting a deleted workflow cleans up after it again, so that a failed
+    cleanup can be retried.
 
+    :param workflow: Workflow to delete.
+    :param all_runs: Whether to delete all runs of the name of the workflow.
+    :param workspace: Whether to remove the workspaces no longer used.
+    :return: The response and its status code, 500 if the cleanup failed.
     :raises REANAWorkflowBusyError: Another operation is modifying one of the
         workflows.
+    :raises REANAWorkflowLockUnavailableError: The operation locks cannot be
+        taken.
+    :raises REANAWorkflowDeletionError: The workflow is running.
     """
     if "delete" in FORCE_GARBAGE_COLLECTION:
         gc.collect()
 
+    workflow_name = get_workflow_name(workflow)
+    lock_ids = _deletion_lock_ids(workflow, all_runs)
     try:
-        with workflow_operation_locks(_deletion_lock_ids(workflow, all_runs)):
-            Session.object_session(workflow).refresh(workflow)
-            return _delete_locked_workflow(workflow, all_runs, workspace)
+        with workflow_operation_locks(lock_ids):
+            return _delete_locked_workflow(workflow, lock_ids, all_runs, workspace)
     except REANAWorkflowBusyError:
         raise REANAWorkflowBusyError(
-            f"Workflow {get_workflow_name(workflow)} is being modified. "
-            "Please try again."
+            f"Workflow {workflow_name} is being modified. Please try again."
         )
 
 
@@ -469,109 +476,167 @@ def _deletion_lock_ids(workflow, all_runs):
     return {workflow.id_} | {workflow_id for (workflow_id,) in sharers}
 
 
-def _delete_locked_workflow(workflow, all_runs, workspace):
-    """Delete a workflow whose operation locks are held."""
-    if workflow.status in [
-        RunStatus.created,
-        RunStatus.finished,
-        RunStatus.stopped,
-        RunStatus.deleted,
-        RunStatus.failed,
-        RunStatus.queued,
-        RunStatus.pending,
-    ]:
-        try:
-            to_be_deleted = [workflow]
-            if all_runs:
-                to_be_deleted += (
-                    Session.query(Workflow)
-                    .filter(
-                        Workflow.name == workflow.name,
-                        Workflow.owner_id == workflow.owner_id,
-                        Workflow.status != RunStatus.running,
-                    )
-                    .all()
-                )
-            for workflow in to_be_deleted:
-                # 1. Stop open interactive sessions
-                int_session = workflow.sessions[0] if workflow.sessions else None
-                if int_session:
-                    kwrm = KubernetesWorkflowRunManager(workflow)
-                    kwrm.stop_interactive_session(int_session.id_)
+def _delete_locked_workflow(workflow, lock_ids, all_runs, workspace):
+    """Delete a workflow whose operation locks are held.
 
-                if workspace:
-                    # 2. delete the workspace
-                    remove_workflow_workspace(workflow.workspace_path)
-                    # 3. update the disk usage of the user
-                    disk_resource = get_default_quota_resource(ResourceType.disk.name)
-                    workflow_disk_resource = (
-                        Session.query(WorkflowResource)
-                        .filter(
-                            WorkflowResource.workflow_id == workflow.id_,
-                            WorkflowResource.resource_id == disk_resource.id_,
-                        )
-                        .one_or_none()
-                    )
-                    disk_usage = None
-                    if workflow_disk_resource:
-                        disk_usage = workflow_disk_resource.quota_used
-
-                    if disk_usage:
-                        # We override the quota update policy checks so that the quotas
-                        # are updated immediately and the user can reuse the freed
-                        # resources without waiting.
-                        store_workflow_disk_quota(
-                            workflow,
-                            bytes_to_sum=-disk_usage,
-                            override_policy_checks=True,
-                        )
-                        update_users_disk_quota(
-                            workflow.owner,
-                            bytes_to_sum=-disk_usage,
-                            override_policy_checks=True,
-                        )
-
-                    # 4. disable retention rules, as the workspace was deleted
-                    workflow.inactivate_workspace_retention_rules()
-
-                # 5. set the workflow as deleted in the database
-                _mark_workflow_as_deleted_in_db(workflow)
-                remove_workflow_jobs_from_cache(workflow)
-
-            if all_runs:
-                message = "All workflows named {0} successfully deleted.".format(
-                    workflow.name
-                )
-            else:
-                message = "Workflow successfully deleted."
-            return (
-                jsonify(
-                    {
-                        "message": message,
-                        "workflow_id": workflow.id_,
-                        "workflow_name": get_workflow_name(workflow),
-                        "status": workflow.status.name,
-                        "user": str(workflow.owner_id),
-                    }
-                ),
-                200,
+    :param lock_ids: UUIDs of the workflows to delete and of their workspace
+        sharers.
+    """
+    workflow_id = workflow.id_
+    try:
+        workflows = lock_workflows(lock_ids)
+        workflow = next(w for w in workflows if w.id_ == workflow_id)
+        workflow_name = get_workflow_name(workflow)
+        if workflow.status == RunStatus.running:
+            raise REANAWorkflowDeletionError(
+                f"Workflow {workflow_name} cannot be deleted as it is currently "
+                "running."
             )
-        except Exception as e:
-            logging.error(traceback.format_exc())
-            return jsonify({"message": str(e)}), 500
-    elif workflow.status == RunStatus.running:
-        raise REANAWorkflowDeletionError(
-            "Workflow {0}.{1} cannot be deleted as it"
-            " is currently running.".format(workflow.name, workflow.run_number)
+        selected = [
+            w
+            for w in workflows
+            if w.id_ == workflow_id
+            or (
+                all_runs
+                and w.name == workflow.name
+                and w.owner_id == workflow.owner_id
+                and w.status != RunStatus.running
+            )
+        ]
+        # A restart may have joined one of the workspaces before the rows were
+        # locked, and would lose its workspace.
+        joined = Session.query(Workflow.id_).filter(
+            Workflow.workspace_path.in_({w.workspace_path for w in selected}),
+            Workflow.id_.notin_(lock_ids),
+        )
+        if joined.first():
+            raise REANAWorkflowBusyError(
+                f"Workflow {workflow_name} is being modified. Please try again."
+            )
+        for w in selected:
+            if w.status != RunStatus.deleted:
+                change_workflow_status(w, RunStatus.deleted)
+        used_paths = {
+            w.workspace_path for w in workflows if w.status != RunStatus.deleted
+        }
+        unused_paths = {w.workspace_path for w in selected} - used_paths
+        if workspace:
+            for w in selected:
+                if w.workspace_path in unused_paths:
+                    w.inactivate_workspace_retention_rules(commit=False)
+        Session.commit()
+    except (REANAWorkflowBusyError, REANAWorkflowDeletionError):
+        Session.rollback()
+        raise
+    except Exception:
+        Session.rollback()
+        logging.exception(f"Could not delete workflow {workflow_id}.")
+        return (
+            jsonify(
+                {
+                    "message": f"Workflow {workflow_id} could not be deleted. "
+                    "Please try again."
+                }
+            ),
+            500,
         )
 
+    # Clean up after every workflow of an unused workspace, including the ones
+    # deleted earlier, and after the selected workflows of the other ones.
+    cleaned_up = [
+        w for w in workflows if w in selected or w.workspace_path in unused_paths
+    ]
+    completed = _clean_up_deleted_workflows(cleaned_up)
+    if completed and workspace:
+        completed = _remove_unused_workspaces(workflows, unused_paths)
+    if not completed:
+        return (
+            jsonify(
+                {
+                    "message": f"Workflow {workflow_name} could not be deleted "
+                    "completely. Please try again."
+                }
+            ),
+            500,
+        )
 
-def _mark_workflow_as_deleted_in_db(workflow):
-    """Mark workflow as deleted."""
-    workflow.status = RunStatus.deleted
-    current_db_sessions = Session.object_session(workflow)
-    current_db_sessions.add(workflow)
-    current_db_sessions.commit()
+    if all_runs:
+        message = f"All workflows named {workflow.name} successfully deleted."
+    else:
+        message = "Workflow successfully deleted."
+    return (
+        jsonify(
+            {
+                "message": message,
+                "workflow_id": workflow.id_,
+                "workflow_name": workflow_name,
+                "status": workflow.status.name,
+                "user": str(workflow.owner_id),
+            }
+        ),
+        200,
+    )
+
+
+def _clean_up_deleted_workflows(workflows):
+    """Remove the interactive sessions and cached jobs of deleted workflows.
+
+    :return: Whether everything was cleaned up.
+    """
+    completed = True
+    for workflow in workflows:
+        try:
+            for int_session in list(workflow.sessions):
+                kwrm = KubernetesWorkflowRunManager(workflow)
+                kwrm.stop_interactive_session(int_session.id_)
+            remove_workflow_jobs_from_cache(workflow)
+        except Exception:
+            Session.rollback()
+            logging.exception(f"Could not clean up after workflow {workflow.id_}.")
+            completed = False
+    return completed
+
+
+def _remove_unused_workspaces(workflows, unused_paths):
+    """Remove workspaces that no workflow uses any more, with their disk usage.
+
+    Set the disk usage of the workflows of a removed workspace to zero, and
+    recalculate the disk usage of their owner. Keep the disk usage of a
+    workspace that could not be removed.
+
+    :param workflows: Workflows of the workspaces, deleted and not.
+    :param unused_paths: Workspaces of deleted workflows only.
+    :return: Whether every workspace was removed.
+    """
+    completed = True
+    removed = []
+    for path in sorted(unused_paths):
+        try:
+            remove_workflow_workspace(path)
+            removed.append(path)
+        except Exception:
+            logging.exception(f"Could not remove workspace {path}.")
+            completed = False
+    if not removed:
+        return completed
+    try:
+        # Update the disk usage at once, whatever the update policy, so that
+        # users can reuse the freed space without waiting.
+        owners = {}
+        for workflow in workflows:
+            if workflow.workspace_path in removed:
+                store_workflow_disk_quota(
+                    workflow, disk_bytes=0, override_policy_checks=True, commit=False
+                )
+                owners[workflow.owner_id] = workflow.owner
+        for owner in owners.values():
+            update_users_disk_quota(owner, override_policy_checks=True, commit=False)
+        Session.commit()
+    except Exception:
+        Session.rollback()
+        logging.exception(f"Could not update the disk usage of workspaces {removed}.")
+        completed = False
+    return completed
 
 
 def get_specification_diff(workflow_a, workflow_b, output_format="unified"):
@@ -664,13 +729,21 @@ def create_workflow_workspace(
 
 
 def remove_workflow_workspace(path):
-    """Remove workflow workspace.
+    """Remove a workflow workspace, succeeding only once it is confirmed absent.
 
-    :param path: Relative path to workspace directory.
-    :return: None.
+    :param path: Path to the workspace directory.
+    :raises OSError: The workspace could not be removed, or checked to be
+        absent, for example because of an input/output or permission error.
     """
-    if os.path.isdir(path):
+    try:
         shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    raise OSError(errno.EEXIST, "Workspace still exists after its removal", path)
 
 
 def mv_files(source, target, workflow):

@@ -23,6 +23,7 @@ from reana_workflow_controller.errors import (
     REANAExternalCallError,
     REANAWorkflowBusyError,
     REANAWorkflowControllerError,
+    REANAWorkflowDeletionError,
     REANAWorkflowLockUnavailableError,
     REANAWorkflowStatusError,
 )
@@ -735,7 +736,7 @@ def set_workflow_status(
         return jsonify({"message": str(e)}), 503 if status == START else 409
     except REANAWorkflowLockUnavailableError as e:
         return jsonify({"message": str(e)}), 503
-    except REANAWorkflowControllerError as e:
+    except (REANAWorkflowControllerError, REANAWorkflowDeletionError) as e:
         return jsonify({"message": str(e)}), 409
     except REANAWorkflowStatusError as e:
         return jsonify({"message": str(e)}), 404

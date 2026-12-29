@@ -11,6 +11,7 @@ import errno
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import uuid
@@ -32,12 +33,19 @@ from reana_db.models import (
     InteractiveSessionType,
     Job,
     JobCache,
+    ResourceType,
     RunStatus,
+    UserResource,
     Workflow,
+    WorkflowResource,
+    WorkspaceRetentionRule,
+    WorkspaceRetentionRuleStatus,
 )
 from reana_db.testing import force_workflow_status
 from reana_db.utils import (
+    get_default_quota_resource,
     get_disk_usage_or_zero,
+    lock_workflows,
     store_workflow_disk_quota,
     update_users_disk_quota,
 )
@@ -47,7 +55,9 @@ from urllib3.exceptions import ReadTimeoutError
 
 from reana_workflow_controller.errors import (
     REANAExternalCallError,
+    REANAWorkflowBusyError,
     REANAWorkflowControllerError,
+    REANAWorkflowDeletionError,
     REANAWorkflowStatusError,
 )
 from reana_workflow_controller.config import compose_reana_url
@@ -211,13 +221,14 @@ def test_workspace_deletion(
         assert not os.path.exists(sample_yadage_workflow_in_db.workspace_path)
         mock_update_user_quota.assert_called_once_with(
             sample_yadage_workflow_in_db.owner,
-            bytes_to_sum=-disk_usage,
             override_policy_checks=True,
+            commit=False,
         )
         mock_update_workflow_quota.assert_called_once_with(
             sample_yadage_workflow_in_db,
-            bytes_to_sum=-disk_usage,
+            disk_bytes=0,
             override_policy_checks=True,
+            commit=False,
         )
     else:
         assert not mock_update_user_quota.called
@@ -244,6 +255,165 @@ def test_deletion_of_workspace_of_an_already_deleted_workflow(
 
     delete_workflow(sample_yadage_workflow_in_db, workspace=True)
     assert not os.path.exists(sample_yadage_workflow_in_db.workspace_path)
+
+
+def _restart_of(workflow, status):
+    """Add a restarted run sharing the workspace of a workflow."""
+    restart = Workflow(
+        id_=uuid.uuid4(),
+        name=workflow.name,
+        owner_id=workflow.owner_id,
+        reana_specification=workflow.reana_specification,
+        type_=workflow.type_,
+        status=status,
+        workspace_path=workflow.workspace_path,
+        restart=True,
+    )
+    Session.add(restart)
+    Session.commit()
+    return restart
+
+
+def _store_workspace_files(workflow):
+    """Add a file to the workspace of a workflow and store its disk usage."""
+    with open(os.path.join(workflow.workspace_path, "data.txt"), "w") as f:
+        f.write("A" * 123)
+    store_workflow_disk_quota(workflow, override_policy_checks=True)
+    update_users_disk_quota(workflow.owner, override_policy_checks=True)
+    return _stored_disk_usage(workflow)[0]
+
+
+def _stored_disk_usage(workflow):
+    """Return the stored disk usage of a workflow and of its owner."""
+    Session.expire_all()
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    return (
+        Session.query(WorkflowResource.quota_used)
+        .filter_by(workflow_id=workflow.id_, resource_id=disk.id_)
+        .scalar(),
+        Session.query(UserResource.quota_used)
+        .filter_by(user_id=workflow.owner_id, resource_id=disk.id_)
+        .scalar(),
+    )
+
+
+def _retention_rule_status(workflow):
+    Session.expire_all()
+    return (
+        Session.query(WorkspaceRetentionRule.status)
+        .filter_by(workflow_id=workflow.id_)
+        .scalar()
+    )
+
+
+@pytest.mark.parametrize("restart_status", [RunStatus.finished, RunStatus.deleted])
+def test_deletion_keeps_a_workspace_shared_with_a_remaining_run(
+    app, session, sample_serial_workflow_with_retention_rule, restart_status
+):
+    """Keep a shared workspace until the last run using it is deleted."""
+    workflow = sample_serial_workflow_with_retention_rule
+    _set_status(workflow, RunStatus.finished)
+    restart = _restart_of(workflow, restart_status)
+    usage = _store_workspace_files(workflow)
+    assert usage
+
+    _, status_code = delete_workflow(restart, workspace=True)
+    assert status_code == 200
+    assert _stored_workflow_start(restart.id_).status == "deleted"
+    assert os.path.exists(workflow.workspace_path)
+    assert _retention_rule_status(workflow) == WorkspaceRetentionRuleStatus.created
+    assert _stored_disk_usage(workflow) == (usage, usage)
+
+    _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    assert not os.path.exists(workflow.workspace_path)
+    assert _retention_rule_status(workflow) == WorkspaceRetentionRuleStatus.inactive
+    assert _stored_disk_usage(workflow) == (0, 0)
+    assert _stored_disk_usage(restart)[0] in (None, 0)
+
+
+@pytest.mark.parametrize(
+    "removal_error",
+    [
+        OSError(errno.EIO, os.strerror(errno.EIO)),
+        PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+        FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT)),
+    ],
+)
+def test_failed_workspace_removal_can_be_retried(
+    app, session, sample_serial_workflow_in_db, removal_error
+):
+    """Keep the disk usage of a workspace not removed, and remove it on a retry."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    usage = _store_workspace_files(workflow)
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.shutil.rmtree",
+        side_effect=removal_error,
+    ):
+        response, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 500
+    assert json.loads(response.get_data())["message"] == (
+        "Workflow sample_serial_workflow_1.1 could not be deleted completely. "
+        "Please try again."
+    )
+    assert _stored_workflow_start(workflow.id_).status == "deleted"
+    assert os.path.exists(workflow.workspace_path)
+    assert _stored_disk_usage(workflow) == (usage, usage)
+
+    _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    assert not os.path.exists(workflow.workspace_path)
+    assert _stored_disk_usage(workflow) == (0, 0)
+
+
+def test_deletion_of_an_absent_workspace_succeeds(
+    app, session, sample_serial_workflow_in_db
+):
+    """Count a workspace that is absent already as removed."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    _store_workspace_files(workflow)
+    shutil.rmtree(workflow.workspace_path)
+    _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    assert _stored_disk_usage(workflow) == (0, 0)
+
+
+def test_deletion_refuses_a_restart_joining_the_workspace_meanwhile(
+    app, session, sample_serial_workflow_in_db
+):
+    """Refuse a deletion if a restart joined the workspace before the locks."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    restarts = []
+
+    def lock_after_a_restart(workflow_ids):
+        restarts.append(_restart_of(workflow, RunStatus.created))
+        return lock_workflows(workflow_ids)
+
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.lock_workflows",
+        side_effect=lock_after_a_restart,
+    ):
+        with pytest.raises(REANAWorkflowBusyError, match="being modified"):
+            delete_workflow(workflow, workspace=True)
+    assert _stored_workflow_start(workflow.id_).status == "finished"
+    assert _stored_workflow_start(restarts[0].id_).status == "created"
+    assert os.path.exists(workflow.workspace_path)
+
+
+def test_deletion_of_a_workflow_running_meanwhile_is_refused(
+    app, session, sample_serial_workflow_in_db
+):
+    """Refuse to delete a workflow found running once locked."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+    _store_workflow_status(workflow.id_, RunStatus.running)
+    with pytest.raises(REANAWorkflowDeletionError, match="currently running"):
+        delete_workflow(workflow, workspace=True)
+    assert _stored_workflow_start(workflow.id_).status == "running"
+    assert os.path.exists(workflow.workspace_path)
 
 
 def test_delete_recursive_wildcard(tmp_shared_volume_path):

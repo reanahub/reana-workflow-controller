@@ -644,7 +644,7 @@ def delete_k8s_objects_if_exist(kubernetes_objects, namespace):
 
 
 def delete_k8s_ingress_object(ingress_name, namespace):
-    """Delete Kubernetes ingress object.
+    """Delete Kubernetes ingress object, counting an absent one as deleted.
 
     :param ingress_name: name of ingress object to delete.
     :param namespace: k8s namespace of ingress object.
@@ -654,8 +654,8 @@ def delete_k8s_ingress_object(ingress_name, namespace):
             name=ingress_name, namespace=namespace, body=client.V1DeleteOptions()
         )
     except ApiException as k8s_api_exception:
-        if k8s_api_exception.reason == "Not Found":
-            raise Exception("K8s object was not found {}.".format(ingress_name))
+        if k8s_api_exception.status == 404:
+            return
         raise Exception(
             "Exception when calling ExtensionsV1beta1->"
             "Api->delete_namespaced_ingress: {}\n".format(k8s_api_exception)

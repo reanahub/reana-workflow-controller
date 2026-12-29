@@ -319,6 +319,30 @@ def test_interactive_session_closure(sample_serial_workflow_in_db, session):
             assert not workflow.sessions
 
 
+def test_closure_of_an_interactive_session_whose_ingress_is_gone(
+    sample_serial_workflow_in_db, session
+):
+    """Close a session whose ingress was deleted already."""
+    workflow = sample_serial_workflow_in_db
+    workflow.sessions.append(
+        InteractiveSession(
+            name="reana-run-session-gone",
+            path="",
+            type_=InteractiveSessionType(0).name,
+            owner_id=workflow.owner_id,
+        )
+    )
+    session.commit()
+    with patch(
+        "reana_workflow_controller.k8s.current_k8s_networking_api_client"
+    ) as networking:
+        networking.delete_namespaced_ingress.side_effect = ApiException(status=404)
+        KubernetesWorkflowRunManager(workflow).stop_interactive_session(
+            workflow.sessions[0].id_
+        )
+    assert not workflow.sessions
+
+
 def test_container_image_aliases():
     """Test generation of docker image aliases."""
     image = "foo/bar"
