@@ -50,7 +50,7 @@ from reana_db.utils import (
     update_users_disk_quota,
 )
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from urllib3.exceptions import ReadTimeoutError
 
 from reana_workflow_controller.errors import (
@@ -151,6 +151,7 @@ def test_delete_workflow_with_interactive_session(
     workflow.sessions.append(int_session)
     session.add(workflow)
     session.commit()
+    int_session_id = int_session.id_
 
     # Test deletion of a workflow with attached interactive session
     with mock.patch.multiple(
@@ -162,6 +163,9 @@ def test_delete_workflow_with_interactive_session(
         assert "Workflow successfully deleted" in data["message"]
         assert http_response == 200
         assert not workflow.sessions
+        assert (
+            not session.query(InteractiveSession).filter_by(id_=int_session_id).count()
+        )
 
 
 @pytest.mark.parametrize("workspace", [True, False])
@@ -414,6 +418,196 @@ def test_deletion_of_a_workflow_running_meanwhile_is_refused(
         delete_workflow(workflow, workspace=True)
     assert _stored_workflow_start(workflow.id_).status == "running"
     assert os.path.exists(workflow.workspace_path)
+
+
+def test_deletion_stops_workloads_before_removing_the_workspace(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads
+):
+    """Delete the producers, then the jobs, and remove the workspace last."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+    calls = mock.Mock()
+    for name, function in kubernetes_workloads.items():
+        calls.attach_mock(function, name)
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.requires_dask", return_value=True
+    ), mock.patch(
+        "reana_workflow_controller.rest.utils.delete_dask_cluster"
+    ) as delete_dask_cluster, mock.patch(
+        "reana_workflow_controller.rest.utils.remove_workflow_workspace",
+        side_effect=utils_module.remove_workflow_workspace,
+    ) as remove_workspace:
+        calls.attach_mock(delete_dask_cluster, "delete_dask_cluster")
+        calls.attach_mock(remove_workspace, "remove_workflow_workspace")
+        _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    assert [call[0] for call in calls.mock_calls] == [
+        "delete_session_objects",
+        "_delete_workflow_job",
+        "delete_dask_cluster",
+        "get_workflows_with_running_pods",
+        "delete_job_objects",
+        "get_workflows_with_running_pods",
+        "remove_workflow_workspace",
+    ]
+    assert kubernetes_workloads["get_workflows_with_running_pods"].call_args_list == [
+        mock.call([workflow.id_], "batch"),
+        mock.call([workflow.id_], None),
+    ]
+    assert not os.path.exists(workflow.workspace_path)
+
+
+@pytest.mark.parametrize("runtime", ["batch", None])
+def test_deletion_keeps_the_workspace_while_pods_run(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads, runtime
+):
+    """Answer 500 while pods run, and complete the deletion on a retry."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+    usage = _store_workspace_files(workflow)
+    running_pods = kubernetes_workloads["get_workflows_with_running_pods"]
+    running_pods.side_effect = lambda ids, kind: (
+        {str(workflow.id_)} if kind == runtime else set()
+    )
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.WORKFLOW_DELETION_POD_TIMEOUT", 0
+    ):
+        _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 500
+    assert _stored_workflow_start(workflow.id_).status == "deleted"
+    assert os.path.exists(workflow.workspace_path)
+    assert _stored_disk_usage(workflow) == (usage, usage)
+    # The jobs that a running batch pod could still create are deleted later.
+    assert kubernetes_workloads["delete_job_objects"].called == (runtime is None)
+
+    running_pods.side_effect = None
+    _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    kubernetes_workloads["delete_job_objects"].assert_called_with(workflow.id_)
+    assert not os.path.exists(workflow.workspace_path)
+    assert _stored_disk_usage(workflow) == (0, 0)
+
+
+def test_deletion_waits_for_pods_to_end(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads
+):
+    """Remove the workspace once the pods end, within the time limit."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+    kubernetes_workloads["get_workflows_with_running_pods"].side_effect = [
+        {str(workflow.id_)},
+        set(),
+        {str(workflow.id_)},
+        set(),
+    ]
+    with mock.patch("reana_workflow_controller.rest.utils.time.sleep") as sleep:
+        _, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 200
+    assert sleep.call_count == 2
+    assert not os.path.exists(workflow.workspace_path)
+
+
+CLEANUP_OPERATIONS = (
+    "delete_session_objects",
+    "_delete_session_rows",
+    "_delete_workflow_job",
+    "delete_dask_cluster",
+    "delete_job_objects",
+)
+
+
+@pytest.mark.parametrize(
+    "failing, skipped",
+    [
+        ("delete_session_objects", {"_delete_session_rows"}),
+        ("_delete_session_rows", set()),
+        ("_delete_workflow_job", {"delete_job_objects"}),
+        ("delete_dask_cluster", set()),
+        ("get_workflows_with_running_pods", {"delete_job_objects"}),
+        ("delete_job_objects", set()),
+    ],
+)
+def test_failed_workload_deletion_keeps_the_workspace(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads, failing, skipped
+):
+    """Answer 500 and keep the workspace when a workload cannot be deleted.
+
+    Attempt the other cleanup operations all the same, deleting the jobs only
+    once the batch pods have ended.
+    """
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.pending)
+    error = (
+        OperationalError("DELETE", {}, Exception("down"))
+        if failing == "_delete_session_rows"
+        else ApiException(status=500, reason="Internal Server Error")
+    )
+    with mock.patch(
+        "reana_workflow_controller.rest.utils.requires_dask", return_value=True
+    ), mock.patch(
+        "reana_workflow_controller.rest.utils.delete_dask_cluster"
+    ) as delete_dask_cluster, mock.patch(
+        "reana_workflow_controller.rest.utils._delete_session_rows"
+    ) as delete_session_rows:
+        operations = dict(
+            kubernetes_workloads,
+            delete_dask_cluster=delete_dask_cluster,
+            _delete_session_rows=delete_session_rows,
+        )
+        operations[failing].side_effect = error
+        response, status_code = delete_workflow(workflow, workspace=True)
+    assert status_code == 500
+    assert (
+        "could not be deleted completely" in json.loads(response.get_data())["message"]
+    )
+    assert {name for name in CLEANUP_OPERATIONS if operations[name].called} == (
+        set(CLEANUP_OPERATIONS) - skipped
+    )
+    assert _stored_workflow_start(workflow.id_).status == "deleted"
+    assert os.path.exists(workflow.workspace_path)
+
+
+def test_failed_cleanup_of_one_run_continues_with_the_others(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads
+):
+    """Clean up after every run of a name, even if one cleanup fails."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    other = _restart_of(workflow, RunStatus.finished)
+    kubernetes_workloads["delete_session_objects"].side_effect = lambda workflow_id: (
+        _raise(ApiException(status=403)) if workflow_id == workflow.id_ else None
+    )
+    _, status_code = delete_workflow(workflow, all_runs=True, workspace=True)
+    assert status_code == 500
+    assert sorted(
+        call.args[0] for call in kubernetes_workloads["delete_job_objects"].mock_calls
+    ) == sorted([workflow.id_, other.id_])
+    assert os.path.exists(workflow.workspace_path)
+
+
+def _raise(error):
+    raise error
+
+
+@pytest.mark.parametrize("deleted_run", ["restart", "workflow"])
+def test_deletion_stops_workloads_of_the_runs_whose_workspace_goes(
+    app, session, sample_serial_workflow_in_db, kubernetes_workloads, deleted_run
+):
+    """Stop the workloads of earlier deleted runs, not those of remaining ones."""
+    workflow = sample_serial_workflow_in_db
+    _set_status(workflow, RunStatus.finished)
+    restart = _restart_of(workflow, RunStatus.deleted)
+    if deleted_run == "restart":
+        delete_workflow(restart, workspace=True)
+        stopped = {restart.id_}
+    else:
+        delete_workflow(workflow, workspace=True)
+        stopped = {workflow.id_, restart.id_}
+    assert {
+        call.args[0]
+        for call in kubernetes_workloads["delete_job_objects"].call_args_list
+    } == stopped
+    assert os.path.exists(workflow.workspace_path) == (deleted_run == "restart")
 
 
 def test_delete_recursive_wildcard(tmp_shared_volume_path):

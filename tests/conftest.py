@@ -18,7 +18,7 @@ import yaml
 
 from flask import current_app
 import pytest
-from mock import patch
+from mock import DEFAULT, patch
 from reana_db.models import (
     Base,
     Job,
@@ -213,6 +213,20 @@ def dask_resource_manager(sample_serial_workflow_in_db_with_dask, mock_user_secr
         single_worker_memory="256Mi",
     )
     return manager
+
+
+@pytest.fixture(autouse=True)
+def kubernetes_workloads():
+    """Mock the Kubernetes workloads that deleting a workflow stops."""
+    with patch.multiple(
+        "reana_workflow_controller.rest.utils",
+        _delete_workflow_job=DEFAULT,
+        delete_job_objects=DEFAULT,
+        delete_session_objects=DEFAULT,
+        get_workflows_with_running_pods=DEFAULT,
+    ) as mocks:
+        mocks["get_workflows_with_running_pods"].return_value = set()
+        yield mocks
 
 
 @pytest.fixture

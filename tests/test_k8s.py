@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from kubernetes import client
+from kubernetes.client.rest import ApiException
 import pytest
 from reana_commons.config import WORKFLOW_RUNTIME_USER_GID, WORKFLOW_RUNTIME_USER_UID
 from reana_commons.k8s.secrets import Secret, UserSecrets, UserSecretsStore
@@ -20,8 +21,11 @@ from reana_workflow_controller.errors import ReservedEnvironmentVariableError
 from reana_workflow_controller.k8s import (
     InteractiveDeploymentK8sBuilder,
     build_interactive_jupyter_deployment_k8s_objects,
+    delete_job_objects,
     delete_k8s_objects_if_exist,
+    delete_session_objects,
     get_compatible_kerberos_k8s_config,
+    get_workflows_with_running_pods,
     instantiate_chained_k8s_objects,
     limit_credential_cache_volumes,
 )
@@ -393,3 +397,109 @@ def test_limit_credential_cache_volumes(monkeypatch, read_only):
     assert volumes[0]["emptyDir"] == expected_empty_dir
     # volumes that are not emptyDir volumes are not changed
     assert volumes[1] == {"name": "krb5-conf", "configMap": {"name": "krb5-conf"}}
+
+
+WORKLOAD_ID = "9eef9a08-5629-420d-8e97-29d498d88e20"
+
+
+def _objects(*names):
+    """Return a Kubernetes object list with the given names."""
+    return SimpleNamespace(
+        items=[SimpleNamespace(metadata=SimpleNamespace(name=name)) for name in names]
+    )
+
+
+def test_delete_session_objects_deletes_every_kind_of_session_object():
+    """Delete the session objects by name, counting absent ones as deleted."""
+    corev1, appsv1, networking = Mock(), Mock(), Mock()
+    networking.delete_namespaced_ingress.side_effect = ApiException(status=404)
+    with patch.multiple(
+        "reana_workflow_controller.k8s",
+        current_k8s_corev1_api_client=corev1,
+        current_k8s_appsv1_api_client=appsv1,
+        current_k8s_networking_api_client=networking,
+    ):
+        delete_session_objects(WORKLOAD_ID)
+    name = f"reana-run-session-{WORKLOAD_ID}"
+    for delete_object, object_name in (
+        (networking.delete_namespaced_ingress, name),
+        (corev1.delete_namespaced_service, name),
+        (appsv1.delete_namespaced_deployment, name),
+        (corev1.delete_namespaced_secret, f"{name}-auth"),
+    ):
+        delete_object.assert_called_once()
+        assert delete_object.call_args.kwargs["name"] == object_name
+    # The controller may delete these kinds of objects, but not list them.
+    for api_client in (corev1, appsv1, networking):
+        assert not [call for call in api_client.method_calls if "list" in call[0]]
+
+
+def test_delete_session_objects_reports_other_errors():
+    """Report an error other than an absent object."""
+    networking = Mock()
+    networking.delete_namespaced_ingress.side_effect = ApiException(status=403)
+    with patch.multiple(
+        "reana_workflow_controller.k8s",
+        current_k8s_corev1_api_client=Mock(),
+        current_k8s_appsv1_api_client=Mock(),
+        current_k8s_networking_api_client=networking,
+    ), pytest.raises(ApiException):
+        delete_session_objects(WORKLOAD_ID)
+
+
+def test_delete_job_objects_deletes_the_jobs_of_the_workflow():
+    """Delete every job of the workflow, retained or suspended ones included."""
+    batchv1 = Mock()
+    batchv1.list_namespaced_job.return_value = _objects("reana-run-job-1")
+    with patch("reana_workflow_controller.k8s.current_k8s_batchv1_api_client", batchv1):
+        delete_job_objects(WORKLOAD_ID)
+    assert batchv1.list_namespaced_job.call_args.kwargs["label_selector"] == (
+        f"reana.io/workflow-uuid in ({WORKLOAD_ID}),"
+        "app.kubernetes.io/instance=reana,reana.io/runtime=job"
+    )
+    deletion = batchv1.delete_namespaced_job.call_args.kwargs
+    assert deletion["name"] == "reana-run-job-1"
+    assert deletion["propagation_policy"] == "Background"
+
+
+def test_get_workflows_with_running_pods_ignores_ended_pods():
+    """Return the workflows with pods in another phase than an ended one."""
+    other_id = str(uuid4())
+
+    def pod(workflow_id, phase):
+        return SimpleNamespace(
+            metadata=SimpleNamespace(labels={"reana.io/workflow-uuid": workflow_id}),
+            status=SimpleNamespace(phase=phase),
+        )
+
+    corev1 = Mock()
+    corev1.list_namespaced_pod.return_value = SimpleNamespace(
+        items=[
+            pod(WORKLOAD_ID, "Succeeded"),
+            pod(WORKLOAD_ID, "Failed"),
+            pod(other_id, "Pending"),
+        ]
+    )
+    with patch("reana_workflow_controller.k8s.current_k8s_corev1_api_client", corev1):
+        assert get_workflows_with_running_pods([WORKLOAD_ID, other_id]) == {other_id}
+        assert get_workflows_with_running_pods([]) == set()
+    assert corev1.list_namespaced_pod.call_count == 1
+    assert corev1.list_namespaced_pod.call_args.kwargs["label_selector"] == (
+        f"reana.io/workflow-uuid in ({','.join(sorted([WORKLOAD_ID, other_id]))}),"
+        "app.kubernetes.io/instance=reana"
+    )
+
+
+def test_get_workflows_with_running_pods_checks_many_workflows_in_batches():
+    """List the pods of many workflows in several requests."""
+    workflow_ids = sorted(str(uuid4()) for _ in range(120))
+    corev1 = Mock()
+    corev1.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    with patch("reana_workflow_controller.k8s.current_k8s_corev1_api_client", corev1):
+        assert get_workflows_with_running_pods(workflow_ids) == set()
+    selected = [
+        call.kwargs["label_selector"].split("(")[1].split(")")[0].split(",")
+        for call in corev1.list_namespaced_pod.call_args_list
+    ]
+    assert [len(ids) for ids in selected] == [50, 50, 20]
+    assert sum(selected, []) == workflow_ids

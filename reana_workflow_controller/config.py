@@ -895,6 +895,19 @@ failed start exists, so that a Kubernetes API that stops replying delays them
 for a limited time only. The default is 60 seconds.
 """
 
+WORKFLOW_DELETION_POD_TIMEOUT = _get_positive_int_env_variable(
+    "REANA_WORKFLOW_DELETION_POD_TIMEOUT", 30
+)
+"""Seconds a deletion waits for the pods of deleted workflows to end.
+
+Deleting a workflow waits first for the batch pods of the deleted workflows to
+end, and then for every pod of the workflows using the workspaces to remove.
+Each wait checks the pods about every second until none runs, and gives up
+after the first check that ends once this many seconds have passed since the
+wait began. If pods still run, the deletion answers that it should be retried,
+keeping the workspace. The default is 30 seconds.
+"""
+
 GITLAB_REQUEST_TIMEOUT = _get_positive_int_env_variable(
     "REANA_GITLAB_REQUEST_TIMEOUT", 30
 )

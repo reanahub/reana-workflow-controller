@@ -46,6 +46,7 @@ from reana_commons.utils import (
 )
 from reana_db.database import Session
 from reana_db.models import (
+    InteractiveSession,
     Job,
     JobCache,
     ResourceUnit,
@@ -67,6 +68,7 @@ from werkzeug.exceptions import BadRequest, NotFound
 
 from reana_workflow_controller.config import (
     PROGRESS_STATUSES,
+    WORKFLOW_DELETION_POD_TIMEOUT,
     REANA_GITLAB_HOST,
     PREVIEWABLE_MIME_TYPE_PREFIXES,
     FORCE_GARBAGE_COLLECTION,
@@ -93,6 +95,11 @@ from reana_workflow_controller.errors import (
     REANAWorkflowDeletionError,
     REANAWorkflowStatusError,
     REANAWorkflowStopError,
+)
+from reana_workflow_controller.k8s import (
+    delete_job_objects,
+    delete_session_objects,
+    get_workflows_with_running_pods,
 )
 from reana_workflow_controller.workflow_locks import workflow_operation_locks
 from reana_workflow_controller.workflow_run_manager import KubernetesWorkflowRunManager
@@ -412,15 +419,16 @@ def build_service_logs(workflow):
     return service_logs
 
 
-def remove_workflow_jobs_from_cache(workflow):
-    """Remove any cached jobs from given workflow.
+def remove_workflow_jobs_from_cache(workflow_id, workspace_path):
+    """Remove any cached jobs of a workflow.
 
-    :param workflow: The workflow object that spawned the jobs.
+    :param workflow_id: UUID of the workflow that spawned the jobs.
+    :param workspace_path: Workspace of the workflow.
     :return: None.
     """
-    jobs = Session.query(Job).filter_by(workflow_uuid=workflow.id_).all()
+    jobs = Session.query(Job).filter_by(workflow_uuid=workflow_id).all()
     for job in jobs:
-        job_path = os.path.join(workflow.workspace_path, "..", "archive", str(job.id_))
+        job_path = os.path.join(workspace_path, "..", "archive", str(job.id_))
         Session.query(JobCache).filter_by(job_id=job.id_).delete()
         remove_workflow_workspace(job_path)
     Session.commit()
@@ -524,6 +532,26 @@ def _delete_locked_workflow(workflow, lock_ids, all_runs, workspace):
             for w in selected:
                 if w.workspace_path in unused_paths:
                     w.inactivate_workspace_retention_rules(commit=False)
+        # Clean up after every workflow of an unused workspace, including the
+        # ones deleted earlier, and after the selected workflows of the other
+        # ones. Keep what the cleanup and the response need, as the workflows
+        # expire on commit and on rollback.
+        cleaned_up = [
+            _DeletedWorkflow(w.id_, w.owner_id, w.workspace_path, requires_dask(w))
+            for w in workflows
+            if w in selected or w.workspace_path in unused_paths
+        ]
+        if all_runs:
+            message = f"All workflows named {workflow.name} successfully deleted."
+        else:
+            message = "Workflow successfully deleted."
+        response = {
+            "message": message,
+            "workflow_id": workflow.id_,
+            "workflow_name": workflow_name,
+            "status": RunStatus.deleted.name,
+            "user": str(workflow.owner_id),
+        }
         Session.commit()
     except (REANAWorkflowBusyError, REANAWorkflowDeletionError):
         Session.rollback()
@@ -541,14 +569,9 @@ def _delete_locked_workflow(workflow, lock_ids, all_runs, workspace):
             500,
         )
 
-    # Clean up after every workflow of an unused workspace, including the ones
-    # deleted earlier, and after the selected workflows of the other ones.
-    cleaned_up = [
-        w for w in workflows if w in selected or w.workspace_path in unused_paths
-    ]
-    completed = _clean_up_deleted_workflows(cleaned_up)
+    completed = _stop_workloads(cleaned_up)
     if completed and workspace:
-        completed = _remove_unused_workspaces(workflows, unused_paths)
+        completed = _remove_unused_workspaces(cleaned_up, unused_paths)
     if not completed:
         return (
             jsonify(
@@ -560,57 +583,151 @@ def _delete_locked_workflow(workflow, lock_ids, all_runs, workspace):
             500,
         )
 
-    if all_runs:
-        message = f"All workflows named {workflow.name} successfully deleted."
-    else:
-        message = "Workflow successfully deleted."
-    return (
-        jsonify(
-            {
-                "message": message,
-                "workflow_id": workflow.id_,
-                "workflow_name": workflow_name,
-                "status": workflow.status.name,
-                "user": str(workflow.owner_id),
-            }
-        ),
-        200,
-    )
+    return jsonify(response), 200
 
 
-def _clean_up_deleted_workflows(workflows):
-    """Remove the interactive sessions and cached jobs of deleted workflows.
+class _DeletedWorkflow(NamedTuple):
+    """What cleaning up after a deleted workflow needs."""
 
-    :return: Whether everything was cleaned up.
+    id_: UUID
+    owner_id: UUID
+    workspace_path: str
+    uses_dask: bool
+
+
+def _attempt(description, operation, *args):
+    """Run a cleanup operation, logging its failure.
+
+    :return: Whether the operation succeeded.
+    """
+    try:
+        operation(*args)
+    except Exception:
+        Session.rollback()
+        logging.exception(f"Could not {description}.")
+        return False
+    return True
+
+
+def _delete_session_rows(workflow_id):
+    """Delete the interactive session records of a workflow."""
+    for int_session in (
+        Session.query(InteractiveSession)
+        .filter(InteractiveSession.workflow.any(Workflow.id_ == workflow_id))
+        .all()
+    ):
+        Session.delete(int_session)
+    Session.commit()
+
+
+def _stop_workloads(workflows):
+    """Delete what could still run in the workspaces of deleted workflows.
+
+    Delete the interactive sessions, batch jobs and Dask resources, each one
+    even if deleting another one failed. Wait for the batch pods to end, as
+    their job controllers could still create jobs, and then delete the jobs
+    and the cached jobs of the workflows whose batch pods ended.
+
+    :param workflows: Deleted workflows, as ``_DeletedWorkflow``.
+    :return: Whether everything was deleted.
     """
     completed = True
-    for workflow in workflows:
-        try:
-            for int_session in list(workflow.sessions):
-                kwrm = KubernetesWorkflowRunManager(workflow)
-                kwrm.stop_interactive_session(int_session.id_)
-            remove_workflow_jobs_from_cache(workflow)
-        except Exception:
-            Session.rollback()
-            logging.exception(f"Could not clean up after workflow {workflow.id_}.")
+    batch_deleted = []
+    for w in workflows:
+        if _attempt(
+            f"delete the session of workflow {w.id_}", delete_session_objects, w.id_
+        ):
+            completed = (
+                _attempt(
+                    f"delete the session records of workflow {w.id_}",
+                    _delete_session_rows,
+                    w.id_,
+                )
+                and completed
+            )
+        else:
+            completed = False
+        if _attempt(
+            f"delete the batch job of workflow {w.id_}", _delete_workflow_job, w.id_
+        ):
+            batch_deleted.append(w)
+        else:
+            completed = False
+        if w.uses_dask:
+            completed = (
+                _attempt(
+                    f"delete the Dask cluster of workflow {w.id_}",
+                    delete_dask_cluster,
+                    w.id_,
+                    w.owner_id,
+                )
+                and completed
+            )
+    try:
+        running = _wait_for_pods_to_end([w.id_ for w in batch_deleted], runtime="batch")
+    except Exception:
+        logging.exception("Could not check the batch pods of deleted workflows.")
+        return False
+    if running:
+        logging.error(f"Batch pods of workflows {sorted(running)} still run.")
+        completed = False
+    for w in batch_deleted:
+        if str(w.id_) in running:
+            continue
+        if _attempt(f"delete the jobs of workflow {w.id_}", delete_job_objects, w.id_):
+            completed = (
+                _attempt(
+                    f"remove the cached jobs of workflow {w.id_}",
+                    remove_workflow_jobs_from_cache,
+                    w.id_,
+                    w.workspace_path,
+                )
+                and completed
+            )
+        else:
             completed = False
     return completed
+
+
+def _wait_for_pods_to_end(workflow_ids, runtime=None):
+    """Wait for a limited time for the pods of workflows to end.
+
+    :return: UUIDs, as strings, of the workflows whose pods still run.
+    """
+    deadline = time.monotonic() + WORKFLOW_DELETION_POD_TIMEOUT
+    while True:
+        running = get_workflows_with_running_pods(workflow_ids, runtime)
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(1)
 
 
 def _remove_unused_workspaces(workflows, unused_paths):
     """Remove workspaces that no workflow uses any more, with their disk usage.
 
-    Set the disk usage of the workflows of a removed workspace to zero, and
+    Keep a workspace while a pod of one of its workflows has not ended. Set the
+    disk usage of the workflows of a removed workspace to zero, and
     recalculate the disk usage of their owner. Keep the disk usage of a
     workspace that could not be removed.
 
-    :param workflows: Workflows of the workspaces, deleted and not.
+    :param workflows: Deleted workflows, as ``_DeletedWorkflow``, including
+        every workflow of the unused workspaces.
     :param unused_paths: Workspaces of deleted workflows only.
     :return: Whether every workspace was removed.
     """
     completed = True
     removed = []
+    workflows = [w for w in workflows if w.workspace_path in unused_paths]
+    try:
+        running = _wait_for_pods_to_end([w.id_ for w in workflows])
+    except Exception:
+        logging.exception(f"Could not check the pods using workspaces {unused_paths}.")
+        return False
     for path in sorted(unused_paths):
+        if any(str(w.id_) in running for w in workflows if w.workspace_path == path):
+            logging.error(f"Pods using workspace {path} still run.")
+            completed = False
+            continue
         try:
             remove_workflow_workspace(path)
             removed.append(path)
@@ -623,12 +740,13 @@ def _remove_unused_workspaces(workflows, unused_paths):
         # Update the disk usage at once, whatever the update policy, so that
         # users can reuse the freed space without waiting.
         owners = {}
-        for workflow in workflows:
-            if workflow.workspace_path in removed:
-                store_workflow_disk_quota(
-                    workflow, disk_bytes=0, override_policy_checks=True, commit=False
-                )
-                owners[workflow.owner_id] = workflow.owner
+        for workflow in Session.query(Workflow).filter(
+            Workflow.id_.in_([w.id_ for w in workflows if w.workspace_path in removed])
+        ):
+            store_workflow_disk_quota(
+                workflow, disk_bytes=0, override_policy_checks=True, commit=False
+            )
+            owners[workflow.owner_id] = workflow.owner
         for owner in owners.values():
             update_users_disk_quota(owner, override_policy_checks=True, commit=False)
         Session.commit()

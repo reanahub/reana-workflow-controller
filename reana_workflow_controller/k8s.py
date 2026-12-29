@@ -12,6 +12,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 from reana_commons.config import (
     K8S_USE_SECURITY_CONTEXT,
+    REANA_COMPONENT_PREFIX,
     REANA_WORKFLOW_UMASK,
     REANA_RUNTIME_SESSIONS_KUBERNETES_NODE_LABEL,
     REANA_RUNTIME_KUBERNETES_NAMESPACE,
@@ -20,11 +21,13 @@ from reana_commons.config import (
 )
 from reana_commons.k8s.api_client import (
     current_k8s_appsv1_api_client,
+    current_k8s_batchv1_api_client,
     current_k8s_corev1_api_client,
     current_k8s_networking_api_client,
 )
 from reana_commons.k8s.kerberos import get_kerberos_k8s_config
 from reana_commons.k8s.secrets import UserSecretsStore
+from reana_commons.utils import build_unique_component_name
 from reana_commons.k8s.volumes import (
     get_k8s_cvmfs_volumes,
     get_workspace_volume,
@@ -32,6 +35,8 @@ from reana_commons.k8s.volumes import (
 
 from reana_workflow_controller.config import (  # isort:skip
     JUPYTER_INTERACTIVE_SESSION_DEFAULT_PORT,
+    KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+    KUBERNETES_REQUEST_READ_TIMEOUT,
     REANA_INGRESS_ANNOTATIONS,
     REANA_INGRESS_CLASS_NAME,
     REANA_INGRESS_HOST,
@@ -41,6 +46,9 @@ from reana_workflow_controller.config import (  # isort:skip
     REANA_RUNTIME_SESSIONS_SUPPLEMENTAL_GROUPS,
 )
 from reana_workflow_controller.labels import (
+    INSTANCE_LABEL,
+    RUNTIME_LABEL,
+    WORKFLOW_UUID_LABEL,
     runtime_labels,
     workflow_runtime_selector,
 )
@@ -660,6 +668,110 @@ def delete_k8s_ingress_object(ingress_name, namespace):
             "Exception when calling ExtensionsV1beta1->"
             "Api->delete_namespaced_ingress: {}\n".format(k8s_api_exception)
         )
+
+
+WORKLOAD_SELECTOR_MAX_WORKFLOWS = 50
+"""Most workflows whose pods one Kubernetes request lists."""
+
+
+def _workload_selector(workflow_ids, runtime=None):
+    """Return the label selector of the workloads of workflows."""
+    selector = "{} in ({}),{}={}".format(
+        WORKFLOW_UUID_LABEL,
+        ",".join(sorted(str(workflow_id) for workflow_id in workflow_ids)),
+        INSTANCE_LABEL,
+        REANA_COMPONENT_PREFIX,
+    )
+    if runtime:
+        selector += f",{RUNTIME_LABEL}={runtime}"
+    return selector
+
+
+def _request_timeout():
+    """Return the connect and read timeouts of Kubernetes requests."""
+    return (KUBERNETES_REQUEST_CONNECT_TIMEOUT, KUBERNETES_REQUEST_READ_TIMEOUT)
+
+
+def _delete_object(delete_object, name, **options):
+    """Delete a Kubernetes object, counting an absent one as deleted."""
+    try:
+        delete_object(
+            name=name,
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            _request_timeout=_request_timeout(),
+            **options,
+        )
+    except ApiException as error:
+        if error.status != 404:
+            raise
+
+
+def _delete_labelled_objects(list_objects, delete_object, selector, **options):
+    """Delete the Kubernetes objects matching a selector, absent ones included."""
+    objects = list_objects(
+        namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+        label_selector=selector,
+        _request_timeout=_request_timeout(),
+    )
+    for k8s_object in objects.items:
+        _delete_object(delete_object, k8s_object.metadata.name, **options)
+
+
+def delete_session_objects(workflow_id):
+    """Delete the ingress, service, deployment and secret of a workflow session.
+
+    Delete them by their names, which derive from the workflow UUID, as the
+    controller may delete these kinds of objects but not list them.
+    """
+    name = build_unique_component_name("run-session", workflow_id)
+    for delete_object, object_name in (
+        (current_k8s_networking_api_client.delete_namespaced_ingress, name),
+        (current_k8s_corev1_api_client.delete_namespaced_service, name),
+        (current_k8s_appsv1_api_client.delete_namespaced_deployment, name),
+        (current_k8s_corev1_api_client.delete_namespaced_secret, f"{name}-auth"),
+    ):
+        _delete_object(delete_object, object_name, propagation_policy="Background")
+
+
+def delete_job_objects(workflow_id):
+    """Delete the Kubernetes jobs that reana-job-controller created for a workflow.
+
+    This includes retained completed jobs and suspended jobs without pods.
+    """
+    _delete_labelled_objects(
+        current_k8s_batchv1_api_client.list_namespaced_job,
+        current_k8s_batchv1_api_client.delete_namespaced_job,
+        _workload_selector([workflow_id], "job"),
+        propagation_policy="Background",
+    )
+
+
+def get_workflows_with_running_pods(workflow_ids, runtime=None):
+    """Return the UUIDs of the workflows whose pods have not ended yet.
+
+    :param workflow_ids: UUIDs of the workflows to check.
+    :param runtime: Kind of pods to check, such as ``batch``, by default all.
+    :return: UUIDs, as strings, of the workflows having a pod in another phase
+        than ``Succeeded`` or ``Failed``, terminating pods included.
+    """
+    workflow_ids = sorted(str(workflow_id) for workflow_id in workflow_ids)
+    running = set()
+    # Keep the label selectors short when many workflows are deleted at once.
+    for start in range(0, len(workflow_ids), WORKLOAD_SELECTOR_MAX_WORKFLOWS):
+        pods = current_k8s_corev1_api_client.list_namespaced_pod(
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            label_selector=_workload_selector(
+                workflow_ids[start : start + WORKLOAD_SELECTOR_MAX_WORKFLOWS],
+                runtime,
+            ),
+            _request_timeout=_request_timeout(),
+        )
+        running.update(
+            pod.metadata.labels[WORKFLOW_UUID_LABEL]
+            for pod in pods.items
+            if pod.status.phase not in ("Succeeded", "Failed")
+        )
+    return running
 
 
 def check_pod_readiness_by_prefix(
