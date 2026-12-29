@@ -40,6 +40,10 @@ from reana_workflow_controller.config import (  # isort:skip
     REANA_RUNTIME_FS_GROUP_CHANGE_POLICY,
     REANA_RUNTIME_SESSIONS_SUPPLEMENTAL_GROUPS,
 )
+from reana_workflow_controller.labels import (
+    runtime_labels,
+    workflow_runtime_selector,
+)
 from reana_workflow_controller.errors import (
     REANAInteractiveSessionError,
     ReservedEnvironmentVariableError,
@@ -249,10 +253,8 @@ class InteractiveDeploymentK8sBuilder(object):
         self.port = port
         self.path = path
         self.cvmfs_repos = cvmfs_repos or []
-        metadata = client.V1ObjectMeta(
-            name=deployment_name,
-            labels={"reana_workflow_mode": "session"},
-        )
+        self.labels = runtime_labels("session", workflow_id, owner_id)
+        self.selector = workflow_runtime_selector("session", workflow_id)
         self._session_container = client.V1Container(
             name=self.deployment_name, image=self.image, env=[], volume_mounts=[]
         )
@@ -269,9 +271,18 @@ class InteractiveDeploymentK8sBuilder(object):
 
         self.kubernetes_objects = {
             "ingress": self._build_ingress(),
-            "service": self._build_service(metadata),
-            "deployment": self._build_deployment(metadata),
+            "service": self._build_service(self._build_metadata()),
+            "deployment": self._build_deployment(self._build_metadata()),
         }
+
+    def _build_metadata(self, name=None):
+        """Build the metadata of one interactive session object.
+
+        :param name: Name of the object, by default the deployment name.
+        """
+        return client.V1ObjectMeta(
+            name=name or self.deployment_name, labels=dict(self.labels)
+        )
 
     def _build_ingress(self):
         """Build ingress Kubernetes object.
@@ -307,6 +318,7 @@ class InteractiveDeploymentK8sBuilder(object):
             metadata=client.V1ObjectMeta(
                 name=self.deployment_name,
                 annotations=REANA_INGRESS_ANNOTATIONS,
+                labels=dict(self.labels),
             ),
         )
         return ingress
@@ -325,7 +337,7 @@ class InteractiveDeploymentK8sBuilder(object):
                     target_port=self.port,
                 )
             ],
-            selector={"app": self.deployment_name},
+            selector=dict(self.selector),
         )
         service = client.V1APIService(
             api_version="v1",
@@ -341,18 +353,12 @@ class InteractiveDeploymentK8sBuilder(object):
         :param metadata: Common Kubernetes metadata for the interactive
             deployment.
         """
-        labels = {
-            "app": self.deployment_name,
-            "reana_workflow_mode": "session",
-            "reana-run-session-workflow-uuid": str(self.workflow_id),
-            "user-uuid": str(self.owner_id),
-        }
         template = client.V1PodTemplateSpec(
-            metadata=client.V1ObjectMeta(labels=labels),
+            metadata=client.V1ObjectMeta(labels=dict(self.labels)),
             spec=self._pod_spec,
         )
         spec = client.V1DeploymentSpec(
-            selector=client.V1LabelSelector(match_labels=labels),
+            selector=client.V1LabelSelector(match_labels=dict(self.selector)),
             replicas=1,
             template=template,
         )
@@ -431,14 +437,7 @@ class InteractiveDeploymentK8sBuilder(object):
         secret = client.V1Secret(
             api_version="v1",
             kind="Secret",
-            metadata=client.V1ObjectMeta(
-                name=secret_name,
-                labels={
-                    "reana_workflow_mode": "session",
-                    "reana-run-session-workflow-uuid": str(self.workflow_id),
-                    "user-uuid": str(self.owner_id),
-                },
-            ),
+            metadata=self._build_metadata(secret_name),
             # Jupyter Docker Stacks' start-notebook.py reads NOTEBOOK_ARGS and
             # shlex-splits it before starting Jupyter. Keeping the complete
             # argument in the Secret avoids materialising the token in the Pod

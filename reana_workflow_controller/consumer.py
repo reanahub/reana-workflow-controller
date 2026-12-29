@@ -42,6 +42,10 @@ from reana_workflow_controller.config import (
     REANA_JOB_STATUS_CONSUMER_PREFETCH_COUNT,
 )
 from reana_workflow_controller.errors import REANAWorkflowControllerError
+from reana_workflow_controller.labels import (
+    format_label_selector,
+    workflow_runtime_selector,
+)
 
 from reana_workflow_controller.dask import requires_dask, delete_dask_cluster
 
@@ -406,7 +410,9 @@ def _delete_workflow_job(workflow_id) -> None:
 def _get_workflow_engine_pod_logs(workflow: Workflow) -> str:
     pods = current_k8s_corev1_api_client.list_namespaced_pod(
         namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-        label_selector=f"reana-run-batch-workflow-uuid={str(workflow.id_)}",
+        label_selector=format_label_selector(
+            workflow_runtime_selector("batch", workflow.id_)
+        ),
         _request_timeout=_kubernetes_request_timeout(),
     )
     for pod in pods.items:

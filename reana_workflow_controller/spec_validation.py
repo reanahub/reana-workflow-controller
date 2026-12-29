@@ -61,6 +61,7 @@ from reana_commons.k8s.api_client import (
 from reana_commons.k8s.volumes import REANA_SHARED_VOLUME_NAME, get_reana_shared_volume
 from reana_commons.validation.sandbox import REPORT_END, REPORT_START
 
+from reana_workflow_controller.labels import runtime_labels
 from reana_workflow_controller.config import (
     REANA_RUNTIME_FS_GROUP_CHANGE_POLICY,
     REANA_WORKFLOW_VALIDATOR_ENV_VARS,
@@ -82,8 +83,6 @@ from reana_workflow_controller.config import (
 )
 
 CONTAINER_NAME = "spec-loader"
-VALIDATOR_APP_LABEL = "reana-run-validation"
-VALIDATOR_INSTANCE_LABEL = "app.kubernetes.io/instance"
 
 # Retry budget for reading a just-terminated validator pod's log: a container
 # that exits right after writing its report can do so before the node flushes
@@ -96,12 +95,8 @@ log = logging.getLogger(__name__)
 
 
 def _validator_labels(component_prefix=None):
-    """Return labels that identify one release's validator pods."""
-    return {
-        "reana_workflow_mode": "spec-validation",
-        "app": VALIDATOR_APP_LABEL,
-        VALIDATOR_INSTANCE_LABEL: component_prefix or REANA_COMPONENT_PREFIX,
-    }
+    """Return labels that identify one release's validator objects."""
+    return runtime_labels("validation", component_prefix=component_prefix)
 
 
 class SpecValidationError(Exception):
@@ -555,6 +550,7 @@ def _build_network_policy(component_prefix=None):
         metadata=client.V1ObjectMeta(
             name="{}-run-validation-egress".format(component_prefix),
             namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            labels=dict(selector_labels),
         ),
         spec=client.V1NetworkPolicySpec(
             pod_selector=client.V1LabelSelector(match_labels=selector_labels),

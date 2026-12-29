@@ -293,8 +293,12 @@ def test_network_policy_selects_only_its_release_validator_pods():
     assert not selects(first_selector, second_labels)
     assert selects(second_selector, second_labels)
     assert not selects(second_selector, first_labels)
-    assert first_labels["app"] == "reana-run-validation"
+    assert first_labels == {
+        "reana.io/runtime": "validation",
+        "app.kubernetes.io/instance": "reana-first",
+    }
     assert first_policy.metadata.name == "reana-first-run-validation-egress"
+    assert first_policy.metadata.labels == first_labels
 
 
 def test_read_report_retries_until_log_is_flushed(monkeypatch):

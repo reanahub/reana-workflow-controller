@@ -145,6 +145,13 @@ def test_get_workflow_engine_pod_logs_preserves_newlines(sample_serial_workflow_
         k8s_corev1_api_client_mock,
     ):
         logs = _get_workflow_engine_pod_logs(workflow)
+        assert k8s_corev1_api_client_mock.list_namespaced_pod.call_args.kwargs[
+            "label_selector"
+        ] == (
+            f"reana.io/workflow-uuid={workflow.id_},"
+            "reana.io/runtime=batch,"
+            "app.kubernetes.io/instance=reana"
+        )
         assert isinstance(logs, str)
         assert pod_log_bytes.decode("utf-8") == logs
         assert "b'" not in logs

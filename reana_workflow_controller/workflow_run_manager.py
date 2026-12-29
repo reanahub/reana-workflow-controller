@@ -55,6 +55,7 @@ from reana_db.config import SQLALCHEMY_DATABASE_URI
 from reana_db.database import Session
 from reana_db.models import Job, JobStatus, InteractiveSession, InteractiveSessionType
 
+from reana_workflow_controller.labels import runtime_labels
 from reana_workflow_controller.errors import (
     REANAInteractiveSessionError,
     ReservedEnvironmentVariableError,
@@ -824,11 +825,7 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
             self.workflow.workspace_path
         )
 
-        labels = {
-            "reana_workflow_mode": "batch",
-            "reana-run-batch-workflow-uuid": str(self.workflow.id_),
-            "user-uuid": owner_id,
-        }
+        labels = runtime_labels("batch", self.workflow.id_, owner_id)
 
         if KUEUE_ENABLED:
             labels["kueue.x-k8s.io/queue-name"] = KUEUE_LOCAL_QUEUE_NAME

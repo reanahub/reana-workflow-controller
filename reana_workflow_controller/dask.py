@@ -17,6 +17,7 @@ from kubernetes.client.rest import ApiException
 from reana_db.database import Session
 from reana_db.models import Service, ServiceStatus, WorkflowService
 from reana_commons.config import (
+    REANA_COMPONENT_PREFIX,
     K8S_CERN_EOS_AVAILABLE,
     K8S_CERN_EOS_MOUNT_CONFIGURATION,
     K8S_USE_SECURITY_CONTEXT,
@@ -50,6 +51,13 @@ from reana_workflow_controller.config import (
     TRAEFIK_ENABLED,
     TRAEFIK_EXTERNAL,
 )
+from reana_workflow_controller.labels import (
+    INSTANCE_LABEL,
+    RUNTIME_LABEL,
+    WORKFLOW_UUID_LABEL,
+    runtime_labels,
+    workflow_runtime_selector,
+)
 from reana_workflow_controller.k8s import (
     get_compatible_kerberos_k8s_config,
     get_scratch_volume,
@@ -65,12 +73,8 @@ DASK_DASHBOARD_PORT = 8787
 DASK_OPERATOR_POD_LABELS = {"app.kubernetes.io/name": "dask-kubernetes-operator"}
 """Labels of the Dask operator pods, which scale and retire Dask workers."""
 
-WORKFLOW_POD_LABELS = (
-    "reana-run-batch-workflow-uuid",
-    "reana-run-job-workflow-uuid",
-    "reana-run-session-workflow-uuid",
-)
-"""Labels holding the workflow UUID of batch, job and session pods."""
+WORKFLOW_RUNTIMES = ("batch", "job", "session", "dask")
+"""Runtimes of a workflow whose pods may connect to its Dask cluster."""
 
 
 def get_dask_network_policy_name(workflow_id):
@@ -79,7 +83,7 @@ def get_dask_network_policy_name(workflow_id):
     Unlike the other Dask resource names, it holds the whole workflow UUID, so
     that it cannot be the name of the policy of another workflow.
     """
-    return f"reana-run-dask-{workflow_id}"
+    return f"{REANA_COMPONENT_PREFIX}-run-dask-{workflow_id}"
 
 
 def build_dask_network_policy(workflow_id, user_id):
@@ -88,19 +92,26 @@ def build_dask_network_policy(workflow_id, user_id):
     The scheduler and the workers accept connections only from the pods of
     the same Dask cluster and of the same workflow, and from the Dask
     operator. The scheduler dashboard stays reachable from anywhere, as it is
-    through its ingress. Dask pods are recognised by the workflow UUID label
-    that the Dask operator copies from the cluster. The policy takes effect
-    where the cluster network plugin enforces network policies.
+    through its ingress. Dask pods are recognised by the workflow and runtime
+    labels that the Dask operator copies from the cluster. The policy takes
+    effect where the cluster network plugin enforces network policies.
     """
     cluster_pods = client.V1LabelSelector(
-        match_labels={"reana-run-dask-workflow-uuid": str(workflow_id)}
+        match_labels=workflow_runtime_selector("dask", workflow_id)
     )
-    workflow_pods = [
-        client.V1NetworkPolicyPeer(
-            pod_selector=client.V1LabelSelector(match_labels={label: str(workflow_id)})
+    workflow_pods = client.V1NetworkPolicyPeer(
+        pod_selector=client.V1LabelSelector(
+            match_labels={
+                WORKFLOW_UUID_LABEL: str(workflow_id),
+                INSTANCE_LABEL: REANA_COMPONENT_PREFIX,
+            },
+            match_expressions=[
+                client.V1LabelSelectorRequirement(
+                    key=RUNTIME_LABEL, operator="In", values=list(WORKFLOW_RUNTIMES)
+                )
+            ],
         )
-        for label in WORKFLOW_POD_LABELS
-    ]
+    )
     dask_operator = client.V1NetworkPolicyPeer(
         namespace_selector=client.V1LabelSelector(
             match_labels={
@@ -119,19 +130,13 @@ def build_dask_network_policy(workflow_id, user_id):
         metadata=client.V1ObjectMeta(
             name=get_dask_network_policy_name(workflow_id),
             namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-            labels={
-                "user-uuid": str(user_id),
-                "reana-run-dask-workflow-uuid": str(workflow_id),
-            },
+            labels=runtime_labels("dask", workflow_id, user_id),
         ),
         spec=client.V1NetworkPolicySpec(
             pod_selector=cluster_pods,
             policy_types=["Ingress"],
             ingress=[
-                client.V1NetworkPolicyIngressRule(
-                    _from=[client.V1NetworkPolicyPeer(pod_selector=cluster_pods)]
-                    + workflow_pods
-                ),
+                client.V1NetworkPolicyIngressRule(_from=[workflow_pods]),
                 client.V1NetworkPolicyIngressRule(
                     _from=[dask_operator],
                     ports=tcp_ports(DASK_SCHEDULER_PORT, DASK_DASHBOARD_PORT),
@@ -296,10 +301,7 @@ class DaskResourceManager:
         # Add the name of the cluster, used in scheduler service name
         self.cluster_body["metadata"] = {
             "name": self.cluster_name,
-            "labels": {
-                "user-uuid": self.user_id,
-                "reana-run-dask-workflow-uuid": self.workflow_id,
-            },
+            "labels": runtime_labels("dask", self.workflow_id, self.user_id),
         }
 
         # self.cluster_body["spec"]["worker"]["spec"]["metadata"] = {"name": "amcik"}
@@ -386,10 +388,7 @@ class DaskResourceManager:
         # Add the name of the dask autoscaler
         self.autoscaler_body["metadata"] = {
             "name": self.autoscaler_name,
-            "labels": {
-                "user-uuid": self.user_id,
-                "reana-run-dask-workflow-uuid": self.workflow_id,
-            },
+            "labels": runtime_labels("dask", self.workflow_id, self.user_id),
         }
 
         # Connect autoscaler to the cluster
@@ -911,17 +910,22 @@ def delete_dask_cluster(workflow_id, user_id) -> None:
         errors.append(f"Error reading Dask cluster for workflow {workflow_id}: {e}")
         owned = cluster_deleted = False
     else:
-        # A cluster without the label was created before it was introduced.
-        owned = cluster_workflow_id in (None, workflow_id, "")
+        # A cluster of this name without the workflow label is not ours.
+        owned = cluster_workflow_id in (None, workflow_id)
         if cluster_workflow_id is None:
             cluster_deleted = True
         elif owned:
             cluster_deleted = attempt("deleting Dask cluster", _delete_dask_cluster)
         else:
             cluster_deleted = True
+            owner = (
+                f"workflow {cluster_workflow_id}"
+                if cluster_workflow_id
+                else "no workflow"
+            )
             logging.warning(
-                f"Dask cluster for workflow {workflow_id} belongs to workflow "
-                f"{cluster_workflow_id}, leaving its resources alone."
+                f"Dask cluster for workflow {workflow_id} belongs to {owner}, "
+                "leaving its resources alone."
             )
 
     if cluster_deleted:
@@ -961,7 +965,7 @@ def _get_dask_cluster_workflow_id(workflow_id):
             return None
         raise
     labels = (cluster.get("metadata") or {}).get("labels") or {}
-    return labels.get("reana-run-dask-workflow-uuid", "")
+    return labels.get(WORKFLOW_UUID_LABEL, "")
 
 
 def _delete_dask_cluster(workflow_id):
@@ -1047,10 +1051,7 @@ def create_dask_dashboard_ingress(workflow_id, user_id):
             "name": get_dask_component_name(
                 workflow_id, "dashboard_ingress_middleware"
             ),
-            "labels": {
-                "user-uuid": user_id,
-                "reana-run-dask-workflow-uuid": workflow_id,
-            },
+            "labels": runtime_labels("dask", workflow_id, user_id),
             "namespace": REANA_RUNTIME_KUBERNETES_NAMESPACE,
         },
         "spec": {
@@ -1085,10 +1086,7 @@ def create_dask_dashboard_ingress(workflow_id, user_id):
         metadata=client.V1ObjectMeta(
             name=get_dask_component_name(workflow_id, "dashboard_ingress"),
             annotations=dashboard_annotations,
-            labels={
-                "user-uuid": user_id,
-                "reana-run-dask-workflow-uuid": workflow_id,
-            },
+            labels=runtime_labels("dask", workflow_id, user_id),
         ),
         spec=client.V1IngressSpec(
             rules=[

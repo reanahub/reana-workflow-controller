@@ -125,6 +125,38 @@ def test_interactive_deployment_k8s_builder_user_secrets(monkeypatch):
     assert pod.containers[0].security_context.seccomp_profile.type == "RuntimeDefault"
 
 
+def test_interactive_deployment_k8s_builder_labels_session_objects(monkeypatch):
+    """Label all session objects and select the session pod by its workflow."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.labels.REANA_COMPONENT_PREFIX", "worker-lab"
+    )
+    workflow_id, owner_id = uuid4(), uuid4()
+    builder = InteractiveDeploymentK8sBuilder(
+        "session-name", workflow_id, owner_id, "workspace", "image", 8888, "/path"
+    )
+    builder.add_session_secret("not-in-labels")
+    objs = builder.get_deployment_objects()
+
+    labels = {
+        "reana.io/workflow-uuid": str(workflow_id),
+        "reana.io/user-uuid": str(owner_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "worker-lab",
+    }
+    selector = {
+        "reana.io/workflow-uuid": str(workflow_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "worker-lab",
+    }
+    deployment = objs["deployment"]
+    for kind in ("ingress", "secret", "service", "deployment"):
+        assert objs[kind].metadata.labels == labels, kind
+    assert objs["secret"].metadata.name == "session-name-auth"
+    assert deployment.spec.template.metadata.labels == labels
+    assert deployment.spec.selector.match_labels == selector
+    assert objs["service"].spec.selector == selector
+
+
 @pytest.mark.parametrize("reserved_name", ["NOTEBOOK_ARGS", "REANA_WORKSPACE"])
 def test_interactive_deployment_rejects_reserved_user_secret(
     monkeypatch, reserved_name

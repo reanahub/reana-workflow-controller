@@ -26,6 +26,7 @@ from reana_workflow_controller.dask import (
     build_dask_network_policy,
     create_dask_dashboard_ingress,
     delete_dask_cluster,
+    get_dask_network_policy_name,
     requires_dask,
 )
 
@@ -461,6 +462,12 @@ def test_prepare_cluster(dask_resource_manager):
             dask_resource_manager.cluster_body["metadata"]["name"]
             == dask_resource_manager.cluster_name
         )
+        assert dask_resource_manager.cluster_body["metadata"]["labels"] == {
+            "reana.io/workflow-uuid": "9eef9a08-5629-420d-8e97-29d498d88e20",
+            "reana.io/user-uuid": "user-123",
+            "reana.io/runtime": "dask",
+            "app.kubernetes.io/instance": "reana",
+        }
 
         assert {
             "name": "DASK_SCHEDULER_URI",
@@ -629,6 +636,67 @@ def test_create_dask_dashboard_ingress_appends_to_existing_middlewares(
     ]
     assert middlewares.startswith("default-existing@kubernetescrd,")
     assert middlewares.count(",") == 1
+
+
+def test_create_dask_dashboard_ingress_labels_and_names_objects(
+    mock_k8s_client,
+):
+    """Name the dashboard objects after the cluster and label them as Dask."""
+    workflow_id = "9eef9a08-5629-420d-8e97-29d498d88e20"
+    with patch("reana_workflow_controller.dask.REANA_INGRESS_ANNOTATIONS", {}), patch(
+        "reana_workflow_controller.dask.REANA_RUNTIME_KUBERNETES_NAMESPACE",
+        "reana-runtime",
+    ), patch(
+        "reana_workflow_controller.dask.current_k8s_networking_api_client"
+    ) as mock_networking_client:
+        create_dask_dashboard_ingress(workflow_id=workflow_id, user_id="user-123")
+
+    labels = {
+        "reana.io/workflow-uuid": workflow_id,
+        "reana.io/user-uuid": "user-123",
+        "reana.io/runtime": "dask",
+        "app.kubernetes.io/instance": "reana",
+    }
+    middleware = mock_k8s_client.create_namespaced_custom_object.call_args.kwargs[
+        "body"
+    ]
+    ingress = mock_networking_client.create_namespaced_ingress.call_args.kwargs["body"]
+    assert middleware["metadata"]["name"] == (
+        "reana-run-dask-9eef9a08-dashboard-replacepath"
+    )
+    assert middleware["metadata"]["labels"] == labels
+    assert ingress.metadata.name == "reana-run-dask-9eef9a08-dashboard"
+    assert ingress.metadata.labels == labels
+    assert ingress.metadata.annotations[
+        "traefik.ingress.kubernetes.io/router.middlewares"
+    ] == ("reana-runtime-reana-run-dask-9eef9a08-dashboard-replacepath@kubernetescrd")
+    backend = ingress.spec.rules[0].http.paths[0].backend.service
+    assert backend.name == "reana-run-dask-9eef9a08-scheduler"
+
+
+def test_prepare_autoscaler_labels_autoscaler(dask_resource_manager):
+    """Name the autoscaler after the cluster and label it as Dask."""
+    dask_resource_manager.autoscaler_body = {"spec": {}}
+    dask_resource_manager._prepare_autoscaler()
+
+    metadata = dask_resource_manager.autoscaler_body["metadata"]
+    assert metadata["name"] == "reana-run-dask-9eef9a08-autoscaler"
+    assert metadata["labels"] == {
+        "reana.io/workflow-uuid": "9eef9a08-5629-420d-8e97-29d498d88e20",
+        "reana.io/user-uuid": "user-123",
+        "reana.io/runtime": "dask",
+        "app.kubernetes.io/instance": "reana",
+    }
+
+
+def test_get_dask_network_policy_name_follows_component_prefix(monkeypatch):
+    """Name the network policy after the component prefix and the workflow."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.dask.REANA_COMPONENT_PREFIX", "worker-lab"
+    )
+    assert get_dask_network_policy_name(WORKFLOW_ID) == (
+        f"worker-lab-run-dask-{WORKFLOW_ID}"
+    )
 
 
 def test_create_dask_dashboard_ingress_sets_middleware_when_none_configured(
@@ -871,33 +939,43 @@ def test_build_dask_network_policy(monkeypatch):
     policy = ApiClient().sanitize_for_serialization(
         build_dask_network_policy(WORKFLOW_ID, "user-123")
     )
-    dask_pods = {"matchLabels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}
+    dask_pods = {
+        "matchLabels": {
+            "reana.io/workflow-uuid": WORKFLOW_ID,
+            "reana.io/runtime": "dask",
+            "app.kubernetes.io/instance": "reana",
+        }
+    }
 
     assert policy["metadata"]["name"] == POLICY_NAME
     assert policy["metadata"]["namespace"] == "reana-runtime"
-    assert policy["metadata"]["labels"]["reana-run-dask-workflow-uuid"] == WORKFLOW_ID
+    assert policy["metadata"]["labels"] == {
+        "reana.io/workflow-uuid": WORKFLOW_ID,
+        "reana.io/user-uuid": "user-123",
+        "reana.io/runtime": "dask",
+        "app.kubernetes.io/instance": "reana",
+    }
     assert policy["spec"]["podSelector"] == dask_pods
     assert policy["spec"]["policyTypes"] == ["Ingress"]
     peers_rule, operator_rule, dashboard_rule = policy["spec"]["ingress"]
 
     assert peers_rule == {
         "from": [
-            {"podSelector": dask_pods},
             {
                 "podSelector": {
-                    "matchLabels": {"reana-run-batch-workflow-uuid": WORKFLOW_ID}
+                    "matchLabels": {
+                        "reana.io/workflow-uuid": WORKFLOW_ID,
+                        "app.kubernetes.io/instance": "reana",
+                    },
+                    "matchExpressions": [
+                        {
+                            "key": "reana.io/runtime",
+                            "operator": "In",
+                            "values": ["batch", "job", "session", "dask"],
+                        }
+                    ],
                 }
-            },
-            {
-                "podSelector": {
-                    "matchLabels": {"reana-run-job-workflow-uuid": WORKFLOW_ID}
-                }
-            },
-            {
-                "podSelector": {
-                    "matchLabels": {"reana-run-session-workflow-uuid": WORKFLOW_ID}
-                }
-            },
+            }
         ]
     }
     assert operator_rule == {
@@ -951,7 +1029,7 @@ def kubernetes_api():
             "metadata": {"uid": "cluster-uid"}
         }
         api.custom_objects.get_namespaced_custom_object.return_value = {
-            "metadata": {"labels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}
+            "metadata": {"labels": {"reana.io/workflow-uuid": WORKFLOW_ID}}
         }
         api.networking.read_namespaced_network_policy.side_effect = (
             lambda name, namespace: _existing_policy()
@@ -1114,18 +1192,19 @@ def _deleted_kinds(kubernetes_api):
     "cluster, owned, deleted",
     [
         (
-            {"metadata": {"labels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}},
+            {"metadata": {"labels": {"reana.io/workflow-uuid": WORKFLOW_ID}}},
             True,
             {"daskclusters", "daskautoscalers", "networkpolicies"},
         ),
+        ({"metadata": {}}, False, {"networkpolicies"}),
         (
-            {"metadata": {}},
-            True,
-            {"daskclusters", "daskautoscalers", "networkpolicies"},
+            {"metadata": {"labels": {"reana-run-dask-workflow-uuid": WORKFLOW_ID}}},
+            False,
+            {"networkpolicies"},
         ),
         (ApiException(status=404), True, {"daskautoscalers", "networkpolicies"}),
         (
-            {"metadata": {"labels": {"reana-run-dask-workflow-uuid": str(uuid4())}}},
+            {"metadata": {"labels": {"reana.io/workflow-uuid": str(uuid4())}}},
             False,
             {"networkpolicies"},
         ),

@@ -305,6 +305,29 @@ def test_create_job_spec_kerberos(
     assert "krb5-conf" in volumes
 
 
+@pytest.mark.parametrize("kueue_enabled", [False, True])
+def test_create_job_spec_labels_batch_job_and_pod(
+    sample_serial_workflow_in_db, mock_user_secrets, monkeypatch, kueue_enabled
+):
+    """Label the batch Job and its pod with the workflow, owner and runtime."""
+    monkeypatch.setattr(
+        "reana_workflow_controller.workflow_run_manager.KUEUE_ENABLED", kueue_enabled
+    )
+    workflow = sample_serial_workflow_in_db
+    job = KubernetesWorkflowRunManager(workflow)._create_job_spec("run-batch-test")
+
+    labels = {
+        "reana.io/workflow-uuid": str(workflow.id_),
+        "reana.io/user-uuid": str(workflow.owner_id),
+        "reana.io/runtime": "batch",
+        "app.kubernetes.io/instance": "reana",
+    }
+    if kueue_enabled:
+        labels["kueue.x-k8s.io/queue-name"] = "local-queue-batch"
+    assert job.metadata.labels == labels
+    assert job.spec.template.metadata.labels == labels
+
+
 def test_create_job_spec_job_controller_runs_as_runtime_user(
     sample_serial_workflow_in_db,
     mock_user_secrets,

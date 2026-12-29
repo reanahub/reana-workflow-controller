@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2024 CERN.
+# Copyright (C) 2024, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -26,7 +26,7 @@ def test_fetch_workflow_logs():
     mock_search.assert_called_once_with(
         "wf_id",
         "fluentbit-workflow_log",
-        "kubernetes.labels.reana-run-batch-workflow-uuid.keyword",
+        "kubernetes.labels.reana.io/workflow-uuid.keyword",
     )
 
 
