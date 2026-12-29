@@ -880,7 +880,8 @@ KUBERNETES_REQUEST_CONNECT_TIMEOUT = _get_positive_int_env_variable(
 """Seconds to wait for the Kubernetes API to accept a connection.
 
 It applies to each attempt of the requests that fetch the engine logs of a
-finishing workflow and delete its job. The default is 10 seconds.
+finishing workflow and delete its job, and to the check whether the job of a
+failed start exists. The default is 10 seconds.
 """
 
 KUBERNETES_REQUEST_READ_TIMEOUT = _get_positive_int_env_variable(
@@ -889,8 +890,9 @@ KUBERNETES_REQUEST_READ_TIMEOUT = _get_positive_int_env_variable(
 """Seconds to wait for the Kubernetes API to send data.
 
 It applies to each attempt of the requests that fetch the engine logs of a
-finishing workflow and delete its job, so that a Kubernetes API that stops
-replying delays them for a limited time only. The default is 60 seconds.
+finishing workflow and delete its job, and to the check whether the job of a
+failed start exists, so that a Kubernetes API that stops replying delays them
+for a limited time only. The default is 60 seconds.
 """
 
 GITLAB_REQUEST_TIMEOUT = _get_positive_int_env_variable(

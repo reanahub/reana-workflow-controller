@@ -22,10 +22,12 @@ import pytest
 from reana_commons.config import MQ_CONNECTION_STRING
 from kubernetes.client.rest import ApiException
 from mock import DEFAULT, Mock, patch
+from urllib3.exceptions import ReadTimeoutError
 
 from reana_commons.config import (
     KRB5_INIT_CONTAINER_NAME,
     KRB5_RENEW_CONTAINER_NAME,
+    REANA_RUNTIME_KUBERNETES_NAMESPACE,
     WORKFLOW_RUNTIME_USER_GID,
     WORKFLOW_RUNTIME_USER_UID,
 )
@@ -38,6 +40,8 @@ from reana_db.models import (
 )
 
 from reana_workflow_controller.config import (
+    KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+    KUBERNETES_REQUEST_READ_TIMEOUT,
     REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS,
     REANA_RUNTIME_BATCH_TERMINATION_GRACE_PERIOD,
     REANA_RUNTIME_FS_GROUP_CHANGE_POLICY,
@@ -181,6 +185,109 @@ def test_failed_start_leaves_no_job_running(sample_serial_workflow_in_db):
         with pytest.raises(ApiException):
             kwrm.start_batch_workflow_run()
     api_client.create_namespaced_job.assert_not_called()
+
+
+JOB_ABSENT = ApiException(status=404, reason="Not Found")
+REJECTED = ApiException(status=403, reason="Forbidden")
+TIMED_OUT = ReadTimeoutError(None, None, "timed out")
+
+
+@pytest.mark.parametrize(
+    "failing_step, error, dask_created, job_lookup, dask_deleted",
+    [
+        ("job", REJECTED, True, JOB_ABSENT, True),
+        ("job", ApiException(status=429), True, JOB_ABSENT, True),
+        ("job", REJECTED, True, None, False),
+        ("job", REJECTED, True, ApiException(status=500), False),
+        ("job", REJECTED, True, TIMED_OUT, False),
+        ("job", ApiException(status=409), True, JOB_ABSENT, False),
+        ("job", TIMED_OUT, True, JOB_ABSENT, False),
+        ("job", ApiException(status=504), True, JOB_ABSENT, False),
+        ("job", REJECTED, False, JOB_ABSENT, False),
+        ("cvmfs", REJECTED, True, JOB_ABSENT, False),
+        ("cvmfs", TIMED_OUT, True, JOB_ABSENT, False),
+        (None, None, True, JOB_ABSENT, False),
+    ],
+    ids=[
+        "job-rejected",
+        "job-throttled",
+        "job-rejected-job-exists",
+        "job-rejected-lookup-fails",
+        "job-rejected-lookup-times-out",
+        "job-exists",
+        "job-timeout",
+        "job-server-timeout",
+        "dask-not-created",
+        "cvmfs-rejected",
+        "cvmfs-timeout",
+        "started",
+    ],
+)
+def test_failed_start_deletes_the_dask_resources_it_created(
+    sample_serial_workflow_in_db,
+    failing_step,
+    error,
+    dask_created,
+    job_lookup,
+    dask_deleted,
+):
+    """Delete the Dask resources of a start whose job Kubernetes rejected.
+
+    Keep them if the job exists or may exist, as the job creation may still
+    complete after a timeout, and create them only once the CVMFS volume claim
+    exists.
+    """
+    workflow = sample_serial_workflow_in_db
+    with patch(
+        "reana_workflow_controller.workflow_run_manager."
+        "current_k8s_batchv1_api_client"
+    ) as api_client, patch.object(
+        KubernetesWorkflowRunManager, "_create_job_spec", return_value=Mock()
+    ), patch.object(
+        KubernetesWorkflowRunManager,
+        "retrieve_required_cvmfs_repos",
+        return_value=["atlas.cern.ch"],
+    ), patch(
+        "reana_workflow_controller.workflow_run_manager."
+        "create_cvmfs_persistent_volume_claim",
+        side_effect=error if failing_step == "cvmfs" else None,
+    ), patch(
+        "reana_workflow_controller.workflow_run_manager.requires_dask",
+        return_value=True,
+    ), patch(
+        "reana_workflow_controller.workflow_run_manager.DaskResourceManager"
+    ) as dask_resource_manager, patch(
+        "reana_workflow_controller.workflow_run_manager.delete_dask_cluster"
+    ) as delete_dask_cluster:
+        dask_resource_manager.return_value.create_dask_resources.return_value = (
+            dask_created
+        )
+        if failing_step == "job":
+            api_client.create_namespaced_job.side_effect = error
+        api_client.read_namespaced_job.side_effect = job_lookup
+        kwrm = KubernetesWorkflowRunManager(workflow)
+        if failing_step:
+            # The error of the start is the one raised, whatever the lookup.
+            with pytest.raises(type(error)):
+                kwrm.start_batch_workflow_run()
+        else:
+            kwrm.start_batch_workflow_run()
+    assert dask_resource_manager.called == (failing_step != "cvmfs")
+    assert delete_dask_cluster.called == dask_deleted
+    if dask_deleted:
+        delete_dask_cluster.assert_called_once_with(workflow.id_, workflow.owner_id)
+    rejected = isinstance(error, ApiException) and error.status in (403, 429)
+    if failing_step == "job" and dask_created and rejected:
+        api_client.read_namespaced_job.assert_called_once_with(
+            name=f"reana-run-batch-{workflow.id_}",
+            namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+            _request_timeout=(
+                KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+                KUBERNETES_REQUEST_READ_TIMEOUT,
+            ),
+        )
+    else:
+        api_client.read_namespaced_job.assert_not_called()
 
 
 def test_interactive_session_closure(sample_serial_workflow_in_db, session):

@@ -257,7 +257,11 @@ class DaskResourceManager:
             return dask_autoscaler_body
 
     def create_dask_resources(self):
-        """Create necessary Dask resources for the workflow."""
+        """Create necessary Dask resources for the workflow.
+
+        :return: Whether the Dask cluster was created here and kept, so that a
+            start failing afterwards knows to delete it.
+        """
         cluster_created = False
         try:
             self._prepare_cluster()
@@ -282,13 +286,15 @@ class DaskResourceManager:
             # shared by workflows whose UUIDs start alike, and an existing
             # cluster may be running.
             if not cluster_created:
-                return
+                return False
             try:
                 delete_dask_cluster(self.workflow_id, self.user_id)
             except Exception:
                 logging.exception(
                     "Failed to clean up Dask resources after creation error."
                 )
+            return False
+        return cluster_created
 
     def _prepare_cluster(self):
         """Prepare Dask cluster body by adding necessary image-pull secrets, volumes, volume mounts, init containers and sidecar containers."""
@@ -968,9 +974,19 @@ def _get_dask_cluster_workflow_id(workflow_id):
     return labels.get(WORKFLOW_UUID_LABEL, "")
 
 
+def _ignore_absent(delete, *args, **kwargs):
+    """Delete a Kubernetes object, counting an absent object as deleted."""
+    try:
+        delete(*args, **kwargs)
+    except ApiException as error:
+        if error.status != 404:
+            raise
+
+
 def _delete_dask_cluster(workflow_id):
     """Delete the Dask cluster of a workflow."""
-    current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
+    _ignore_absent(
+        current_k8s_custom_objects_api_client.delete_namespaced_custom_object,
         group="kubernetes.dask.org",
         version="v1",
         plural="daskclusters",
@@ -982,7 +998,8 @@ def _delete_dask_cluster(workflow_id):
 
 def _delete_dask_autoscaler(workflow_id):
     """Delete the Dask autoscaler of a workflow."""
-    current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
+    _ignore_absent(
+        current_k8s_custom_objects_api_client.delete_namespaced_custom_object,
         group="kubernetes.dask.org",
         version="v1",
         plural="daskautoscalers",
@@ -1133,7 +1150,8 @@ def delete_dask_dashboard_ingress(workflow_id):
     """Delete K8S Ingress Object for Dask dashboard."""
     errors = []  # Collect errors during deletion attempts
     try:
-        current_k8s_networking_api_client.delete_namespaced_ingress(
+        _ignore_absent(
+            current_k8s_networking_api_client.delete_namespaced_ingress,
             get_dask_component_name(workflow_id, "dashboard_ingress"),
             namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
             body=client.V1DeleteOptions(),
@@ -1144,7 +1162,8 @@ def delete_dask_dashboard_ingress(workflow_id):
         )
 
     try:
-        current_k8s_custom_objects_api_client.delete_namespaced_custom_object(
+        _ignore_absent(
+            current_k8s_custom_objects_api_client.delete_namespaced_custom_object,
             group="traefik.io",
             version="v1alpha1",
             namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,

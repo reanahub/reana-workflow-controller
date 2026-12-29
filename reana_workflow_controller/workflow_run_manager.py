@@ -71,6 +71,7 @@ from reana_workflow_controller.errors import (
 
 from reana_workflow_controller.dask import (
     DaskResourceManager,
+    delete_dask_cluster,
     requires_dask,
 )
 
@@ -90,6 +91,8 @@ from reana_workflow_controller.config import (  # isort:skip
     JOB_CONTROLLER_CONTAINER_PORT,
     JOB_CONTROLLER_ENV_VARS,
     JOB_CONTROLLER_SHUTDOWN_ENDPOINT,
+    KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+    KUBERNETES_REQUEST_READ_TIMEOUT,
     REANA_INTERACTIVE_SESSIONS_DEFAULT_IMAGES,
     REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS,
     REANA_INTERACTIVE_SESSIONS_RECOMMENDED_IMAGES,
@@ -310,6 +313,20 @@ def _pre_stop_hook_timeout(grace_period):
     if grace_period < 2:
         return 0.5
     return max(1, grace_period - min(10, grace_period // 2))
+
+
+def _is_rejected_request(error):
+    """Return whether Kubernetes rejected a request, leaving everything as it was.
+
+    A conflict means that the object exists already, while a timeout, a server
+    error or a lost response leaves open whether the request took effect.
+    """
+    return (
+        isinstance(error, ApiException)
+        and isinstance(error.status, int)
+        and 400 <= error.status < 500
+        and error.status not in (408, 409)
+    )
 
 
 class WorkflowRunManager:
@@ -579,11 +596,15 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
             overwrite_operational_options=overwrite_operational_options,
         )
 
+        dask_created = False
         try:
-            # Create the dask cluster and required resources
+            # Create the shared PVC needed for CVMFS repos first, so that only
+            # the job remains to be created once the Dask cluster exists.
+            if self.retrieve_required_cvmfs_repos():
+                create_cvmfs_persistent_volume_claim()
 
             if requires_dask(self.workflow):
-                DaskResourceManager(
+                dask_created = DaskResourceManager(
                     workflow_id=self.workflow.id_,
                     workflow_spec=self.workflow.reana_specification["workflow"],
                     workflow_workspace=self.workflow.workspace_path,
@@ -614,19 +635,55 @@ class KubernetesWorkflowRunManager(WorkflowRunManager):
                     rucio=self.requires_rucio(),
                 ).create_dask_resources()
 
-            # Create the shared PVC needed for CVMFS repos before the job, so
-            # that a failed start leaves no job running.
-            if self.retrieve_required_cvmfs_repos():
-                create_cvmfs_persistent_volume_claim()
-
             current_k8s_batchv1_api_client.create_namespaced_job(
                 namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE, body=job
             )
 
-        except ApiException as e:
+        except Exception as e:
             msg = "Workflow engine/job controller pod " "creation failed {}".format(e)
             logging.error(msg, exc_info=True)
-            raise e
+            # Delete the Dask resources created here when Kubernetes rejected
+            # the job and no job exists that could need them. Keep them when
+            # the outcome of the job creation is unknown, as the job may still
+            # appear: a retried start reuses them, and the failure that the
+            # scheduler reports when it gives up removes them, as does a
+            # deletion of the workflow.
+            if (
+                dask_created
+                and _is_rejected_request(e)
+                and not self._job_may_exist(workflow_run_name)
+            ):
+                try:
+                    delete_dask_cluster(self.workflow.id_, self.workflow.owner_id)
+                except Exception:
+                    logging.exception(
+                        "Could not delete the Dask resources of workflow "
+                        f"{self.workflow.id_}."
+                    )
+            raise
+
+    def _job_may_exist(self, job_name):
+        """Return whether a job may exist after Kubernetes rejected its creation.
+
+        A rejected creation leaves in place a job that exists already, such as
+        one that an earlier start created.
+        """
+        try:
+            current_k8s_batchv1_api_client.read_namespaced_job(
+                name=job_name,
+                namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
+                _request_timeout=(
+                    KUBERNETES_REQUEST_CONNECT_TIMEOUT,
+                    KUBERNETES_REQUEST_READ_TIMEOUT,
+                ),
+            )
+        except ApiException as error:
+            if error.status == 404:
+                return False
+            logging.exception(f"Could not check whether job {job_name} exists.")
+        except Exception:
+            logging.exception(f"Could not check whether job {job_name} exists.")
+        return True
 
     def start_interactive_session(self, interactive_session_type, image=None, **kwargs):
         """Start an interactive workflow run.

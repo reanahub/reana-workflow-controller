@@ -1103,6 +1103,39 @@ def test_create_dask_resources_deletes_a_cluster_it_created(
     create_resources().assert_called_once_with(WORKFLOW_ID, "user-123")
 
 
+@pytest.mark.parametrize(
+    "policy_error, cluster_results, created",
+    [
+        (None, [{"metadata": {"uid": "cluster-uid"}}] * 2, True),
+        (ApiException(status=403), [], False),
+        (None, [ApiException(status=409)], False),
+        (None, [{"metadata": {"uid": "cluster-uid"}}, ApiException(status=500)], False),
+    ],
+)
+def test_create_dask_resources_reports_a_cluster_it_created(
+    dask_resource_manager,
+    kubernetes_api,
+    monkeypatch,
+    policy_error,
+    cluster_results,
+    created,
+):
+    """Report whether the Dask cluster was created and kept."""
+    monkeypatch.setattr("reana_workflow_controller.dask.DASK_AUTOSCALER_ENABLED", True)
+    kubernetes_api.networking.create_namespaced_network_policy.side_effect = (
+        policy_error
+    )
+    kubernetes_api.custom_objects.create_namespaced_custom_object.side_effect = (
+        cluster_results
+    )
+    with patch.object(dask_resource_manager, "_prepare_cluster"), patch.object(
+        dask_resource_manager, "_prepare_autoscaler"
+    ), patch("reana_workflow_controller.dask.create_dask_dashboard_ingress"), patch(
+        "reana_workflow_controller.dask.delete_dask_cluster"
+    ):
+        assert dask_resource_manager.create_dask_resources() is created
+
+
 def test_create_network_policy_replaces_a_policy_of_the_workflow(
     dask_resource_manager, kubernetes_api
 ):
@@ -1228,6 +1261,25 @@ def test_delete_dask_cluster_leaves_clusters_of_other_workflows(
         delete_dask_cluster(WORKFLOW_ID, "user-123")
     assert _deleted_kinds(kubernetes_api) == deleted
     assert delete_ingress.called == owned
+
+
+def test_delete_dask_cluster_counts_absent_resources_as_deleted(
+    app, kubernetes_api, monkeypatch
+):
+    """Succeed when the Dask resources are gone already, as on a retried deletion."""
+    monkeypatch.setattr("reana_workflow_controller.dask.DASK_AUTOSCALER_ENABLED", True)
+    monkeypatch.setattr("reana_workflow_controller.dask.TRAEFIK_ENABLED", True)
+    absent = ApiException(status=404)
+    kubernetes_api.custom_objects.delete_namespaced_custom_object.side_effect = absent
+    kubernetes_api.networking.delete_namespaced_ingress.side_effect = absent
+    delete_dask_cluster(WORKFLOW_ID, "user-123")
+    assert _deleted_kinds(kubernetes_api) == {
+        "daskclusters",
+        "daskautoscalers",
+        "middlewares",
+        "networkpolicies",
+    }
+    kubernetes_api.networking.delete_namespaced_ingress.assert_called_once()
 
 
 @pytest.mark.parametrize(
